@@ -6,6 +6,7 @@ project(PowerControlPlane
   HOMEPAGE_URL "https://github.com/summonlabs/Power-Control-Plane"
   LANGUAGES CXX)
 
+find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -48,7 +49,27 @@ set(POWER_CONTROL_PLANE_STATE_FORMAT_VERSION 1)
 # ---------------------------------------------------------------------------
 # First-party compile options
 # ---------------------------------------------------------------------------
+# In a shared build Windows looks for the library beside a program. It is placed once in every
+# directory that holds programs.
+function(power_control_plane_place_library target)
+  get_target_property(type ${target} TYPE)
+  if(NOT (WIN32 AND BUILD_SHARED_LIBS AND type STREQUAL "EXECUTABLE"))
+    return()
+  endif()
+  string(MD5 place "${CMAKE_CURRENT_BINARY_DIR}")
+  set(place "power_control_plane_library_${place}")
+  if(NOT TARGET ${place})
+    add_custom_target(${place}
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:power_control_plane>" "$<TARGET_FILE_DIR:${target}>"
+      DEPENDS power_control_plane)
+  endif()
+  add_dependencies(${target} ${place})
+endfunction()
+
 function(power_control_plane_apply_strict_options target)
+  power_control_plane_place_library(${target})
   if(MSVC)
     target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus /EHsc)
     if(POWER_CONTROL_PLANE_WARNINGS_AS_ERRORS)
@@ -115,6 +136,7 @@ target_include_directories(power_control_plane
     "${POWER_CONTROL_PLANE_PRIVATE_INCLUDE}")
 
 target_compile_features(power_control_plane PUBLIC cxx_std_20)
+target_link_libraries(power_control_plane PUBLIC Threads::Threads)
 power_control_plane_apply_strict_options(power_control_plane)
 
 set_target_properties(power_control_plane PROPERTIES

@@ -13,21 +13,8 @@
 #include "support/fixture.hpp"
 #include "support/test_harness.hpp"
 
-namespace {
-
 using namespace power_control_plane;
 using namespace pcp_test;
-
-// Re-encodes a state payload after applying a mutation to its canonical body, so an
-// attack can be expressed as "a structurally valid payload with one field changed".
-Bytes encode_with_version(Bytes payload, std::uint32_t version) {
-  for (unsigned index = 0; index < 4; ++index) {
-    payload[index] = static_cast<std::uint8_t>((version >> (8 * index)) & 0xFFu);
-  }
-  return payload;
-}
-
-}  // namespace
 
 PCP_TEST(repeated_open_commit_close_cycles_leave_no_residue) {
   const std::string root = scratch_directory("adversarial-cycles");

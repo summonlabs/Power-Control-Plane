@@ -23,6 +23,8 @@ using namespace pcp_examples;
 struct Scenario {
   std::string name;
   SimulationBehaviour behaviour;
+  // The state the record has to end in.
+  AttemptState expected;
 };
 
 int run(const std::string& root) {
@@ -49,8 +51,8 @@ int run(const std::string& root) {
   auto boot_key = IdempotencyKey::derive("adapter/bootstrap");
   auto booted = plane.value().bootstrap(lease.value(), facility.value(), OperatingMode::normal,
                                         binding.value(), boot_key.value());
-  if (!booted.has_value()) {
-    return fail(booted.error().describe());
+  if (!committed(booted)) {
+    return fail(reason(booted));
   }
   auto policy = make_baseline_policy(PolicyRevision(1), limits);
   auto state = plane.value().snapshot();
@@ -60,23 +62,27 @@ int run(const std::string& root) {
   }
   auto policy_decision =
       plane.value().rebind_policy(lease.value(), policy.value(), policy_request.value());
-  if (!policy_decision.has_value()) {
-    return fail(policy_decision.error().describe());
+  if (!committed(policy_decision)) {
+    return fail(reason(policy_decision));
   }
   state = plane.value().snapshot();
   auto revalidate_request = make_request(state.value().state(), "adapter/revalidate");
   auto revalidated =
       plane.value().revalidate(lease.value(), binding.value(), revalidate_request.value());
-  if (!revalidated.has_value()) {
-    return fail(revalidated.error().describe());
+  if (!committed(revalidated)) {
+    return fail(reason(revalidated));
   }
 
   const Scenario scenarios[] = {
-      {"full success", SimulationBehaviour::full_success},
-      {"acknowledgement without effect", SimulationBehaviour::acknowledge_only},
-      {"adapter refuses the command", SimulationBehaviour::refuse_command},
-      {"effect contradicts the intent", SimulationBehaviour::effect_contradicts_intent},
-      {"no independent verification", SimulationBehaviour::effect_unverified},
+      {"full success", SimulationBehaviour::full_success, AttemptState::verified},
+      {"acknowledgement without effect", SimulationBehaviour::acknowledge_only,
+       AttemptState::acknowledged},
+      {"adapter refuses the command", SimulationBehaviour::refuse_command,
+       AttemptState::effect_failed},
+      {"effect contradicts the intent", SimulationBehaviour::effect_contradicts_intent,
+       AttemptState::verification_failed},
+      {"no independent verification", SimulationBehaviour::effect_unverified,
+       AttemptState::verification_failed},
   };
   const std::size_t scenario_count = sizeof(scenarios) / sizeof(scenarios[0]);
 
@@ -121,11 +127,12 @@ int run(const std::string& root) {
     // verification independent of the acknowledgement.
     SimulationAdapter adapter(AdapterId::parse("adapter-a").value(), scenario.behaviour);
     SimulationAdapter verifier(AdapterId::parse("verifier-b").value(), scenario.behaviour);
+    SeparatelyVerified separately(adapter, verifier);
     ActuationOutcome outcome;
-    auto decision = plane.value().actuate(lease.value(), intent, attempt_request.value(), adapter,
-                                          outcome);
-    if (!decision.has_value()) {
-      return fail(decision.error().describe());
+    auto decision = plane.value().actuate(lease.value(), intent, attempt_request.value(),
+                                          separately, outcome);
+    if (!committed(decision)) {
+      return fail(reason(decision));
     }
     line("authorization committed: " +
          std::string(decision_committed(decision.value().outcome) ? "yes" : "no"));
@@ -135,7 +142,6 @@ int run(const std::string& root) {
     line("verified: " + std::string(outcome.verified ? "yes" : "no"));
     line("final attempt state: " + std::string(to_string(outcome.final_state)));
     line("detail: " + outcome.detail);
-    static_cast<void>(verifier);
 
     auto after = plane.value().snapshot();
     const AttemptRecord* record = after.value().state().find_attempt(outcome.attempt);
@@ -148,6 +154,10 @@ int run(const std::string& root) {
          std::string(record->effect.has_value() ? "yes" : "no"));
     line("verification recorded: " +
          std::string(record->verification.has_value() ? "yes" : "no"));
+    if (record->state != scenario.expected || outcome.final_state != scenario.expected) {
+      return fail("the attempt was recorded as " + std::string(to_string(record->state)) +
+                  " and reported as " + std::string(to_string(outcome.final_state)));
+    }
     line("SYNTHETIC evidence: produced by a deterministic simulator, not by hardware");
   }
 
@@ -160,6 +170,9 @@ int run(const std::string& root) {
   line("store integrity ok: " + std::string(integrity.value().ok ? "yes" : "no"));
   line("deterministic replay ok: " + std::string(replay.value().ok ? "yes" : "no") +
        " steps=" + std::to_string(replay.value().steps_checked));
+  if (!integrity.value().ok || !replay.value().ok) {
+    return fail("the store did not verify");
+  }
   static_cast<void>(plane.value().release_writer(lease.value()));
   plane.value().close();
   return 0;
@@ -168,10 +181,10 @@ int run(const std::string& root) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string root = argc > 1 ? argv[1] : "example-adapter-store";
+  const std::filesystem::path root = path_argument(argc > 1 ? argv[1] : "example-adapter-store");
   std::error_code error;
   std::filesystem::remove_all(root, error);
-  const int code = run(root);
+  const int code = run(utf8(root));
   std::filesystem::remove_all(root, error);
   return code;
 }

@@ -208,12 +208,17 @@ Result<EvidenceBinding> EvidenceBinding::decode(CanonicalReader& reader,
   if (!refs.has_value()) {
     return refs.error();
   }
+  // References are written in ascending order. Sorting them here would make two
+  // different byte strings the same binding.
+  if (!std::is_sorted(refs.value().begin(), refs.value().end())) {
+    return Error(ErrorCode::corrupt_store, "evidence references are not in canonical order");
+  }
   return EvidenceBinding::create(std::move(refs).value(), limits);
 }
 
 Digest EvidenceBinding::digest() const {
   CanonicalWriter writer;
-  const Limits& limits = Limits::defaults();
+  const Limits limits = detail::digest_limits();
   if (!encode(writer, limits).ok()) {
     return Digest::zero();
   }
@@ -653,21 +658,33 @@ Result<PolicyRule> decode_policy_rule(CanonicalReader& reader, const Limits& lim
   return out;
 }
 
+namespace {
+
+// The canonical order of policy rules: ascending order index, then identity.
+bool rule_precedes(const PolicyRule& a, const PolicyRule& b) noexcept {
+  if (a.order != b.order) {
+    return a.order < b.order;
+  }
+  return a.id < b.id;
+}
+
+}  // namespace
+
 Result<PowerPolicy> PowerPolicy::create(PolicyRevision revision,
                                         std::vector<PolicyRule> rules,
                                         const Limits& limits) {
   PCP_TRY_STATUS(detail::check_count(rules.size(), limits.max_policy_rules, "policy rule"));
-  std::sort(rules.begin(), rules.end(),
-            [](const PolicyRule& a, const PolicyRule& b) {
-              if (a.order != b.order) {
-                return a.order < b.order;
-              }
-              return a.id < b.id;
-            });
-  for (std::size_t index = 1; index < rules.size(); ++index) {
-    if (rules[index].id == rules[index - 1].id) {
-      return Error(ErrorCode::duplicate_identity, "policy names the same rule twice");
-    }
+  std::sort(rules.begin(), rules.end(), rule_precedes);
+  // Two rules with one identity are neighbours only when no other rule stands between
+  // them, so the identities are compared on their own.
+  std::vector<RuleId> identities;
+  identities.reserve(rules.size());
+  for (const PolicyRule& rule : rules) {
+    identities.push_back(rule.id);
+  }
+  std::sort(identities.begin(), identities.end());
+  if (std::adjacent_find(identities.begin(), identities.end()) != identities.end()) {
+    return Error(ErrorCode::duplicate_identity, "policy names the same rule twice");
   }
   PowerPolicy policy;
   policy.revision_ = revision;
@@ -694,12 +711,29 @@ Result<PowerPolicy> PowerPolicy::decode(CanonicalReader& reader, const Limits& l
   if (!rules.has_value()) {
     return rules.error();
   }
-  return PowerPolicy::create(PolicyRevision(revision.value()), std::move(rules).value(), limits);
+  // Rules are written in their canonical order, and sorting them here would make two
+  // different byte strings the same policy. One identity with another rule in between
+  // is read all the same: create() refuses it, but version 1.0.0 published such
+  // policies and their stores have to open.
+  for (std::size_t index = 1; index < rules.value().size(); ++index) {
+    const PolicyRule& previous = rules.value()[index - 1];
+    const PolicyRule& current = rules.value()[index];
+    if (current.id == previous.id) {
+      return Error(ErrorCode::duplicate_identity, "policy names the same rule twice");
+    }
+    if (rule_precedes(current, previous)) {
+      return Error(ErrorCode::corrupt_store, "policy rules are not in canonical order");
+    }
+  }
+  PowerPolicy policy;
+  policy.revision_ = PolicyRevision(revision.value());
+  policy.rules_ = std::move(rules).value();
+  return policy;
 }
 
 Digest PowerPolicy::digest() const {
   CanonicalWriter writer;
-  const Limits& limits = Limits::defaults();
+  const Limits limits = detail::digest_limits();
   if (!encode(writer, limits).ok()) {
     return Digest::zero();
   }

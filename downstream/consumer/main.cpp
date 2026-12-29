@@ -84,6 +84,30 @@ Result<MutationRequest> consumer_request(const ControlPlane& plane, std::string_
   return request;
 }
 
+// Acts through one adapter and has the outcome checked by another one: the control plane
+// accepts a verification only from an adapter that did not acknowledge the command itself.
+class SeparatelyVerified final : public ActuationAdapter {
+ public:
+  [[nodiscard]] AdapterId id() const override { return acting_.id(); }
+  [[nodiscard]] Result<Acknowledgement> issue(const IssuedCommand& command) override {
+    return acting_.issue(command);
+  }
+  [[nodiscard]] Result<ObservedEffect> observe(const IssuedCommand& command) override {
+    return acting_.observe(command);
+  }
+  [[nodiscard]] Result<VerificationReport> verify(const IssuedCommand& command,
+                                                  const ObservedEffect& effect) override {
+    return verifying_.verify(command, effect);
+  }
+  [[nodiscard]] bool synthetic() const noexcept override { return true; }
+
+ private:
+  SimulationAdapter acting_{AdapterId::parse("consumer-adapter").value(),
+                            SimulationBehaviour::full_success};
+  SimulationAdapter verifying_{AdapterId::parse("consumer-verifier").value(),
+                               SimulationBehaviour::full_success};
+};
+
 int run(const std::string& root) {
   EngineOptions options;
   auto plane = ControlPlane::open(root, StoreOpenMode::read_write, options);
@@ -166,8 +190,7 @@ int run(const std::string& root) {
   if (!attempt_request.has_value()) {
     return fail(attempt_request.error().describe());
   }
-  SimulationAdapter adapter(AdapterId::parse("consumer-adapter").value(),
-                            SimulationBehaviour::full_success);
+  SeparatelyVerified adapter;
   ActuationOutcome outcome;
   auto decision = plane.value().actuate(lease.value(), intent, attempt_request.value(), adapter,
                                         outcome);
@@ -182,6 +205,9 @@ int run(const std::string& root) {
             << to_string(outcome.final_state) << ", verified=" << (outcome.verified ? 1 : 0)
             << '\n';
   std::cout << "actuation evidence is SYNTHETIC (deterministic simulator)\n";
+  if (!outcome.verified) {
+    return fail("the effect of the action was not verified");
+  }
 
   auto integrity = plane.value().verify_store();
   auto replay = plane.value().verify_replay();

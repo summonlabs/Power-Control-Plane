@@ -22,6 +22,10 @@
 
 #include "example_support.hpp"
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
+
 namespace {
 
 using namespace power_control_plane;
@@ -96,17 +100,24 @@ int run_child(const std::string& root) {
   return fail("the child was expected to terminate inside the publication");
 }
 
-int run_parent(const std::string& root, const std::string& executable) {
+// `root_argument` is the root as it came, in the encoding of the command line.
+int run_parent(const std::string& root_argument, const std::string& executable) {
+  const std::string root = utf8(path_argument(root_argument.c_str()));
   heading("crash child");
-  // The whole command is wrapped in an extra pair of quotes: the host command
-  // interpreter strips the outermost quotes, which is what makes an executable path
-  // containing spaces survive.
-  const std::string command =
-      "\"\"" + executable + "\" --crash-child \"" + root + "\"\"";
-  const int child_status = std::system(command.c_str());
+  // Both paths may contain spaces, so both are quoted. The command interpreter of
+  // Windows strips the outermost quotes of the whole line, hence the extra pair there.
+  std::string command = "\"" + executable + "\" --crash-child \"" + root_argument + "\"";
+#if defined(_WIN32)
+  command = "\"" + command + "\"";
+#endif
+  std::cout.flush();
+  int child_status = std::system(command.c_str());
+#if !defined(_WIN32)
+  child_status = WIFEXITED(child_status) ? WEXITSTATUS(child_status) : -1;
+#endif
   line("child exit status: " + std::to_string(child_status));
-  if (child_status == 0) {
-    return fail("the crash child exited successfully, so no crash was exercised");
+  if (child_status != kCrashExitCode) {
+    return fail("the crash child did not end inside the publication");
   }
 
   heading("reopen after process death");
@@ -150,12 +161,15 @@ int run_parent(const std::string& root, const std::string& executable) {
   auto request = make_request(snapshot.value().state(), "crash/revalidate");
   auto revalidated =
       plane.value().revalidate(lease.value(), topology.value(), request.value());
-  if (!revalidated.has_value()) {
-    return fail(revalidated.error().describe());
+  if (!committed(revalidated)) {
+    return fail(reason(revalidated));
   }
   show_decision(plane.value().limits(), revalidated.value());
   line("evidence fresh after revalidation: " +
        std::string(plane.value().revalidation_status().evidence_fresh ? "yes" : "no"));
+  if (freshness.evidence_fresh || !plane.value().revalidation_status().evidence_fresh) {
+    return fail("evidence must be fresh after the revalidation and not before");
+  }
 
   heading("verification");
   auto integrity = plane.value().verify_store();
@@ -166,6 +180,9 @@ int run_parent(const std::string& root, const std::string& executable) {
   line("store integrity ok: " + std::string(integrity.value().ok ? "yes" : "no"));
   line("deterministic replay ok: " + std::string(replay.value().ok ? "yes" : "no") +
        " steps=" + std::to_string(replay.value().steps_checked));
+  if (!integrity.value().ok || !replay.value().ok) {
+    return fail("the store did not verify");
+  }
   static_cast<void>(plane.value().release_writer(lease.value()));
   plane.value().close();
   return 0;
@@ -174,13 +191,17 @@ int run_parent(const std::string& root, const std::string& executable) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string root = argc > 2 ? argv[2] : "example-crash-recovery-store";
-  if (argc > 1 && std::string(argv[1]) == "--crash-child") {
-    return run_child(root);
+  const bool child = argc > 2 && std::string(argv[1]) == "--crash-child";
+  const char* const argument = child      ? argv[2]
+                               : argc > 1 ? argv[1]
+                                          : "example-crash-recovery-store";
+  const std::filesystem::path root = path_argument(argument);
+  if (child) {
+    return run_child(utf8(root));
   }
   std::error_code error;
   std::filesystem::remove_all(root, error);
-  const int code = run_parent(root, argv[0]);
+  const int code = run_parent(argument, argv[0]);
   std::filesystem::remove_all(root, error);
   return code;
 }

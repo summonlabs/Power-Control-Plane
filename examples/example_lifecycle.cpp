@@ -48,8 +48,8 @@ int run(const std::string& root) {
   }
   auto booted = plane.value().bootstrap(lease.value(), facility.value(), OperatingMode::normal,
                                         binding.value(), key.value());
-  if (!booted.has_value()) {
-    return fail(booted.error().describe());
+  if (!committed(booted)) {
+    return fail(reason(booted));
   }
   show_decision(limits, booted.value());
 
@@ -68,8 +68,8 @@ int run(const std::string& root) {
   }
   auto policy_decision =
       plane.value().rebind_policy(lease.value(), policy.value(), policy_request.value());
-  if (!policy_decision.has_value()) {
-    return fail(policy_decision.error().describe());
+  if (!committed(policy_decision)) {
+    return fail(reason(policy_decision));
   }
   show_decision(limits, policy_decision.value());
 
@@ -81,13 +81,16 @@ int run(const std::string& root) {
   }
   auto revalidated =
       plane.value().revalidate(lease.value(), binding.value(), revalidate_request.value());
-  if (!revalidated.has_value()) {
-    return fail(revalidated.error().describe());
+  if (!committed(revalidated)) {
+    return fail(reason(revalidated));
   }
   show_decision(limits, revalidated.value());
   const RevalidationReport freshness = plane.value().revalidation_status();
   line("evidence fresh: " + std::string(freshness.evidence_fresh ? "yes" : "no"));
   line("freshness detail: " + freshness.detail);
+  if (!freshness.evidence_fresh) {
+    return fail("a revalidation must make the bound evidence fresh");
+  }
 
   heading("protected obligation and capacity commitment");
   state = plane.value().snapshot();
@@ -110,8 +113,8 @@ int run(const std::string& root) {
   }
   auto obligation_decision = plane.value().record_obligation(
       lease.value(), obligation, obligation_request.value());
-  if (!obligation_decision.has_value()) {
-    return fail(obligation_decision.error().describe());
+  if (!committed(obligation_decision)) {
+    return fail(reason(obligation_decision));
   }
   show_decision(limits, obligation_decision.value());
 
@@ -135,8 +138,8 @@ int run(const std::string& root) {
   }
   auto grant_decision =
       plane.value().grant_permission(lease.value(), grant, grant_request.value());
-  if (!grant_decision.has_value()) {
-    return fail(grant_decision.error().describe());
+  if (!committed(grant_decision)) {
+    return fail(reason(grant_decision));
   }
   show_decision(limits, grant_decision.value());
 
@@ -152,8 +155,8 @@ int run(const std::string& root) {
   transition.key = transition_request.value().key;
   auto transition_decision =
       plane.value().request_mode_transition(lease.value(), transition);
-  if (!transition_decision.has_value()) {
-    return fail(transition_decision.error().describe());
+  if (!committed(transition_decision)) {
+    return fail(reason(transition_decision));
   }
   show_decision(limits, transition_decision.value());
 
@@ -186,8 +189,8 @@ int run(const std::string& root) {
   }
   auto action_decision =
       plane.value().authorize_action(lease.value(), intent, action_request.value());
-  if (!action_decision.has_value()) {
-    return fail(action_decision.error().describe());
+  if (!committed(action_decision)) {
+    return fail(reason(action_decision));
   }
   show_decision(limits, action_decision.value());
 
@@ -203,6 +206,9 @@ int run(const std::string& root) {
   }
   line("deterministic replay ok: " + std::string(replay.value().ok ? "yes" : "no") +
        " steps=" + std::to_string(replay.value().steps_checked));
+  if (!integrity.value().ok || !replay.value().ok) {
+    return fail("the store did not verify");
+  }
 
   auto status = plane.value().status();
   if (!status.has_value()) {
@@ -224,10 +230,10 @@ int run(const std::string& root) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string root = argc > 1 ? argv[1] : "example-lifecycle-store";
+  const std::filesystem::path root = path_argument(argc > 1 ? argv[1] : "example-lifecycle-store");
   std::error_code error;
   std::filesystem::remove_all(root, error);
-  const int code = run(root);
+  const int code = run(utf8(root));
   std::filesystem::remove_all(root, error);
   return code;
 }

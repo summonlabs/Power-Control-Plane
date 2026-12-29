@@ -35,6 +35,8 @@ namespace power_control_plane::detail {
 
 [[nodiscard]] std::string join_path(std::string_view parent, std::string_view child);
 
+// True for every entry of that name, a dangling link included, and for one the host refuses to
+// describe: only a name that is certainly free counts as absent.
 [[nodiscard]] bool path_exists(const std::string& path);
 [[nodiscard]] bool is_directory(const std::string& path);
 [[nodiscard]] bool is_reparse_point(const std::string& path);
@@ -50,5 +52,8 @@ namespace power_control_plane::detail {
 // Directory entries (names only), sorted for determinism. Never recursive.
 [[nodiscard]] Result<std::vector<std::string>> list_directory(const std::string& path,
                                                               const Limits& limits);
+
+// Gives way to other programs for about a millisecond.
+void pause_briefly();
 
 }  // namespace power_control_plane::detail

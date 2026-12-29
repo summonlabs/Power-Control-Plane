@@ -75,6 +75,40 @@ if(TARGET pcp_cli)
   power_control_plane_add_test(pcp_test_cli test_cli.cpp)
 endif()
 
+# One program per subject of the README. Each runs in a folder of its own, and every case
+# makes its files in a folder nobody else uses (contract/scratch.hpp).
+foreach(subject IN ITEMS store takeover files hooks format state digest identity authority replay
+                         attempts threads transitions retention permissions obligations precedence
+                         policy modes model tool process examples report)
+  set(contract_target test_contract_${subject})
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/${contract_target}.cpp")
+    continue()
+  endif()
+  if(subject STREQUAL "tool" AND NOT TARGET pcp_cli)
+    continue()
+  endif()
+  if(subject STREQUAL "examples" AND NOT TARGET pcp_example_lifecycle)
+    continue()
+  endif()
+  power_control_plane_add_test(${contract_target}
+    contract/${contract_target}.cpp
+    contract/end_children.cpp)
+  target_include_directories(${contract_target} PRIVATE "${CMAKE_SOURCE_DIR}/src")
+  foreach(program IN ITEMS pcp_cli pcp_probe pcp_bench pcp_example_lifecycle
+                           pcp_example_stale_authority pcp_example_crash_recovery
+                           pcp_example_adapter_simulation)
+    if(TARGET ${program})
+      string(TOUPPER "${program}" program_name)
+      target_compile_definitions(${contract_target} PRIVATE
+        "PROGRAM_${program_name}=\"$<TARGET_FILE:${program}>\"")
+      add_dependencies(${contract_target} ${program})
+    endif()
+  endforeach()
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/contract-run/${subject}")
+  set_tests_properties(${contract_target} PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/contract-run/${subject}")
+endforeach()
+
 # The downstream consumer is configured, built, and run out of tree against an
 # installed package. It is enabled by pointing POWER_CONTROL_PLANE_DOWNSTREAM_PREFIX
 # at an install prefix produced by this project.
@@ -85,7 +119,8 @@ if(POWER_CONTROL_PLANE_DOWNSTREAM_PREFIX)
       -DPCP_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/downstream
       -DPCP_PREFIX=${POWER_CONTROL_PLANE_DOWNSTREAM_PREFIX}
       -DPCP_GENERATOR=${CMAKE_GENERATOR}
-      -DPCP_CONFIG=$$<CONFIG>
+      -DPCP_CONFIG=$<CONFIG>
+      -DPCP_CXX_COMPILER=${CMAKE_CXX_COMPILER}
       -P "${CMAKE_SOURCE_DIR}/cmake/RunDownstreamCheck.cmake")
   # The check configures a nested CMake project, which needs a usable C++ toolchain.
   # The script locates the MSVC developer environment itself; when none can be

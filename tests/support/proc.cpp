@@ -7,6 +7,10 @@
 #include <sstream>
 #include <string>
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
+
 #ifndef PCP_PROBE_EXECUTABLE
 #error "PCP_PROBE_EXECUTABLE must be defined by the build"
 #endif
@@ -14,7 +18,17 @@
 namespace pcp_test {
 namespace {
 
-std::string quote(const std::string& text) { return "\"" + text + "\""; }
+std::string quote(const std::string& text) {
+#if defined(_WIN32)
+  return "\"" + text + "\"";
+#else
+  std::string out = "'";
+  for (const char letter : text) {
+    out += letter == '\'' ? std::string("'\\''") : std::string(1, letter);
+  }
+  return out + "'";
+#endif
+}
 
 std::uint64_t next_serial() {
   static std::uint64_t serial = 0;
@@ -46,15 +60,17 @@ power_control_plane::Result<ProcessOutcome> run_process(const std::string& execu
   // interpreter strips the outermost pair, which is what lets an executable and a
   // working directory containing spaces survive; without the wrapper the interpreter
   // truncates the path at the first space.
-  std::string command = "\"";
-  command.append(quote(executable));
+  std::string command = quote(executable);
   for (const std::string& argument : arguments) {
     command.push_back(' ');
     command.append(quote(argument));
   }
   command.append(" > ");
   command.append(quote(capture.string()));
-  command.append(" 2>&1\"");
+  command.append(" 2>&1");
+#if defined(_WIN32)
+  command = "\"" + command + "\"";
+#endif
 
   const int status = std::system(command.c_str());
 

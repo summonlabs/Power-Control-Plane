@@ -6,10 +6,21 @@
 // API; nothing here reaches into internal headers or bypasses the engine.
 
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(_WIN32)
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#if !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "power_control_plane/engine.hpp"
 
@@ -28,6 +39,65 @@ inline int fail(const std::string& text) {
   std::cerr << "example failed: " << text << '\n';
   return 1;
 }
+
+// An argument of the command line as a path. Windows hands arguments over in its own code
+// page, which some standard libraries take for UTF-8.
+inline std::filesystem::path path_argument(const char* argument) {
+#if defined(_WIN32)
+  const int size = ::MultiByteToWideChar(CP_ACP, 0, argument, -1, nullptr, 0);
+  if (size <= 0) {
+    return {};
+  }
+  std::wstring wide(static_cast<std::size_t>(size), L'\0');
+  ::MultiByteToWideChar(CP_ACP, 0, argument, -1, wide.data(), size);
+  wide.resize(wide.size() - 1);
+  return wide;
+#else
+  return argument;
+#endif
+}
+
+// The store root as the library takes it: UTF-8, whatever the code page of the host says.
+inline std::string utf8(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string(text.begin(), text.end());
+}
+
+// A step the example rests on. A refusal is a value, not an error, so looking only for an
+// error would let the example report success over a step that never happened.
+inline bool committed(const Result<AuthorizationDecision>& decision) {
+  return decision.has_value() && decision_committed(decision.value().outcome);
+}
+inline std::string reason(const Result<AuthorizationDecision>& decision) {
+  return decision.has_value() ? describe_decision(decision.value(), Limits::defaults())
+                              : decision.error().describe();
+}
+
+// Issues and observes through one adapter and has the outcome checked by another one. The
+// control plane accepts a verification only from an adapter that did not acknowledge the
+// command itself.
+class SeparatelyVerified final : public ActuationAdapter {
+ public:
+  SeparatelyVerified(SimulationAdapter& acting, SimulationAdapter& verifying)
+      : acting_(acting), verifying_(verifying) {}
+
+  [[nodiscard]] AdapterId id() const override { return acting_.id(); }
+  [[nodiscard]] Result<Acknowledgement> issue(const IssuedCommand& command) override {
+    return acting_.issue(command);
+  }
+  [[nodiscard]] Result<ObservedEffect> observe(const IssuedCommand& command) override {
+    return acting_.observe(command);
+  }
+  [[nodiscard]] Result<VerificationReport> verify(const IssuedCommand& command,
+                                                  const ObservedEffect& effect) override {
+    return verifying_.verify(command, effect);
+  }
+  [[nodiscard]] bool synthetic() const noexcept override { return true; }
+
+ private:
+  SimulationAdapter& acting_;
+  SimulationAdapter& verifying_;
+};
 
 // A deterministic evidence binding. Fixed generation, revision, epoch, and
 // incarnation keep example output reproducible across runs, which is what makes an

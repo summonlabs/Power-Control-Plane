@@ -30,10 +30,10 @@ bool make_directory_link(const std::filesystem::path& link, const std::filesyste
     return false;
   }
 #else
-  std::error_code error;
-  std::filesystem::create_directory_symlink(target, link, error);
-  if (error) {
-    diagnostic = error.message();
+  std::error_code refused;
+  std::filesystem::create_directory_symlink(target, link, refused);
+  if (refused) {
+    diagnostic = refused.message();
     return false;
   }
 #endif

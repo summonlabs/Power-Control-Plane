@@ -119,7 +119,7 @@ class CanonicalReader {
     }
     std::uint16_t value = 0;
     for (unsigned index = 0; index < 2; ++index) {
-      value |= static_cast<std::uint16_t>(data_[offset_++]) << (8 * index);
+      value = static_cast<std::uint16_t>(value | (data_[offset_++] << (8 * index)));
     }
     return value;
   }

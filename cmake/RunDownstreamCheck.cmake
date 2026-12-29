@@ -13,10 +13,18 @@ foreach(required PCP_SOURCE_DIR PCP_BINARY_DIR PCP_PREFIX)
   if(NOT DEFINED ${required})
     message(FATAL_ERROR "RunDownstreamCheck.cmake requires -D${required}=...")
   endif()
+  # The nested project looks at a relative path from another folder than this script.
+  get_filename_component(${required} "${${required}}" ABSOLUTE)
 endforeach()
 
+# The consumer is built with the compiler the package was built with. Only cl needs the
+# developer environment; entering it for another compiler would make CMake pick cl.
 set(pcp_vcvars "")
-if(WIN32)
+set(pcp_compiler_name "cl")
+if(PCP_CXX_COMPILER)
+  get_filename_component(pcp_compiler_name "${PCP_CXX_COMPILER}" NAME_WE)
+endif()
+if(WIN32 AND pcp_compiler_name MATCHES "^(cl|clang-cl)$")
   set(pcp_program_files_x86 "$ENV{ProgramFiles\(x86\)}")
   set(pcp_vswhere "${pcp_program_files_x86}/Microsoft Visual Studio/Installer/vswhere.exe")
   if(EXISTS "${pcp_vswhere}")
@@ -90,10 +98,16 @@ if(DEFINED PCP_GENERATOR AND NOT PCP_GENERATOR STREQUAL "")
 endif()
 if(DEFINED PCP_CONFIG AND NOT PCP_CONFIG STREQUAL "")
   list(APPEND configure_command "-DCMAKE_BUILD_TYPE=${PCP_CONFIG}")
+  # A generator with several configurations takes the configuration here.
+  set(pcp_build_config --config "${PCP_CONFIG}")
+endif()
+if(PCP_CXX_COMPILER AND pcp_vcvars STREQUAL "")
+  list(APPEND configure_command "-DCMAKE_CXX_COMPILER=${PCP_CXX_COMPILER}")
 endif()
 
 pcp_run("downstream configure" ${configure_command})
-pcp_run("downstream build" "${CMAKE_COMMAND}" --build "${PCP_BINARY_DIR}")
-pcp_run("downstream run" "${CMAKE_COMMAND}" --build "${PCP_BINARY_DIR}" --target run_consumer)
+pcp_run("downstream build" "${CMAKE_COMMAND}" --build "${PCP_BINARY_DIR}" ${pcp_build_config})
+pcp_run("downstream run" "${CMAKE_COMMAND}" --build "${PCP_BINARY_DIR}" ${pcp_build_config}
+        --target run_consumer)
 
 message(STATUS "downstream consumer output:\n${pcp_last_output}")

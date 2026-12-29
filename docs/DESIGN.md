@@ -116,7 +116,8 @@ Ownership audit performed by inspection:
   body precisely so that the verbs that already hold `commit_mutex` can call the body;
 * the publication hook is invoked inside the writer critical section, which is a
   deliberate invariant, and a re-entrant call from the hook is refused rather than
-  served;
+  served; that holds for every mutation verb of the engine as well;
+* adapters are called with no lock held, so an adapter can use the control plane;
 * shutdown (`close`) takes `authority_mutex` only, and releases the operating-system
   lock before returning, so no waiter can be blocked by a closing store;
 * readers never block on a publication in progress: the head pointer swap happens after
@@ -142,9 +143,10 @@ Ownership audit performed by inspection:
   Any drift makes it unusable, and a revoked, superseded, or exhausted grant can never
   be replayed.
 * Authorization, issued command, acknowledgement, observed effect, and verified effect
-  are five separate states, each published as its own authoritative revision. A
-  verification report produced by the adapter that acknowledged the command is refused
-  as not independent.
+  are five separate states, each published as its own authoritative revision. The command
+  is recorded as issued before it is handed to the adapter, so a command that cannot be
+  recorded never leaves. A verification report produced by the adapter that acknowledged
+  the command is refused as not independent.
 
 ## Idempotency and retention
 
@@ -153,6 +155,13 @@ bounded index inside the authoritative state, and the replay check runs before a
 staleness check, so a retry of a lost response returns the recorded result even though
 the generation has moved on. A denied or indeterminate operation is not recorded, so a
 retry is judged afresh.
+
+A key belongs to one operation. A request of another kind or with other content under a
+committed key is refused as a conflict instead of being answered with the recorded
+result. What a caller fills in from the state of the moment - the planned authority,
+declared generations, the issue and expiry marks of a grant, the next policy revision -
+does not make a retry a different operation. A replayed revalidation publishes nothing
+and therefore makes no evidence fresh.
 
 Retention semantics: the index is bounded by `Limits::max_replay_records` and attempts
 by `Limits::max_attempts`. When a bound is exceeded, the oldest published operation

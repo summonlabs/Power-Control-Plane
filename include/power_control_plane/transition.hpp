@@ -140,6 +140,10 @@ struct ModeTransitionPayload {
   OperatingMode to = OperatingMode::normal;
   std::vector<ObligationSuspension> suspensions;
   AuthorityReference authority;
+  // The permission this transition spends one use of, or zero when the mode
+  // transition table asks for none. Encoded only when it is not zero, so payloads
+  // logged before a mode transition spent its permission keep their bytes.
+  PermissionId permission;
 };
 
 struct EvidenceBindingPayload {
@@ -205,6 +209,12 @@ struct AttemptTransitionPayload {
 [[nodiscard]] Result<ModeTransitionPayload> decode_mode_transition_payload(
     CanonicalReader& reader, const Limits& limits);
 
+// The permission a transition from the current mode to the target spends: the first
+// grant, in identity order, that is usable now for the action kind the mode
+// transition table names. Zero when the table asks for none or no grant is usable.
+[[nodiscard]] PermissionId mode_transition_permission(const FacilityState& state,
+                                                      OperatingMode target);
+
 [[nodiscard]] Status encode_attempt_authorized_payload(
     CanonicalWriter& writer, const AttemptAuthorizedPayload& value, const Limits& limits);
 [[nodiscard]] Result<AttemptAuthorizedPayload> decode_attempt_authorized_payload(
@@ -227,7 +237,8 @@ struct AttemptTransitionPayload {
 [[nodiscard]] Result<PermissionRetirePayload> decode_permission_retire_payload(
     CanonicalReader& reader, const Limits& limits);
 
-// Canonical payload bound used by every transition decoder.
+// Canonical payload bound used by every transition decoder: the largest payload the
+// other limits allow for one transition.
 [[nodiscard]] std::size_t transition_payload_bound(const Limits& limits) noexcept;
 
 }  // namespace power_control_plane

@@ -10,7 +10,8 @@
 //
 // The explanation trace always contains at least one step, including for accepted
 // decisions, so "why was this allowed" is answerable from the recorded decision
-// alone.
+// alone. The first step of a refusal is its reason; what was only noted on the way
+// follows.
 
 #include <cstdint>
 #include <optional>

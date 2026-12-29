@@ -8,6 +8,7 @@
 // partially interpreted value.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -19,6 +20,33 @@
 #include "power_control_plane/limits.hpp"
 
 namespace power_control_plane::detail {
+
+// Limits for encodings that are only hashed. A digest names a value whatever the
+// limits of the session are: encoded under Limits::defaults(), every value above a
+// default bound had the digest of nothing and could not be told from another one.
+// The counts stay far below the largest size_t so that bounds computed from them
+// do not wrap.
+[[nodiscard]] inline Limits digest_limits() noexcept {
+  constexpr std::size_t kUnbounded = 0x7FFFFFFFu;
+  Limits limits;
+  limits.max_text_field_bytes = kUnbounded;
+  limits.max_evidence_bindings = kUnbounded;
+  limits.max_interlocks = kUnbounded;
+  limits.max_obligations = kUnbounded;
+  limits.max_capacity_commitments = kUnbounded;
+  limits.max_permissions = kUnbounded;
+  limits.max_policy_rules = kUnbounded;
+  limits.max_permission_scope_kinds = kUnbounded;
+  limits.max_permission_scope_targets = kUnbounded;
+  limits.max_scope_targets = kUnbounded;
+  limits.max_attempts = kUnbounded;
+  limits.max_replay_records = kUnbounded;
+  limits.max_transition_log_entries = kUnbounded;
+  limits.max_attempt_events = kUnbounded;
+  limits.max_mode_history = kUnbounded;
+  limits.max_payload_bytes = kUnbounded;
+  return limits;
+}
 
 [[nodiscard]] inline Status write_text(CanonicalWriter& writer, std::string_view value,
                                        std::size_t max_bytes) {
@@ -91,6 +119,15 @@ template <class T, class DecodeFn>
     message.append(what);
     message.append(" count exceeds the configured bound");
     return Error(ErrorCode::limit_exceeded, std::move(message));
+  }
+  // An entry takes at least one byte, so a count above the bytes present is a
+  // truncation. It is refused here because the bound alone does not protect the
+  // allocation below when the limits were raised.
+  if (count.value() > reader.remaining()) {
+    std::string message = "declared ";
+    message.append(what);
+    message.append(" count exceeds the bytes present");
+    return Error(ErrorCode::corrupt_store, std::move(message));
   }
   std::vector<T> items;
   items.reserve(count.value());

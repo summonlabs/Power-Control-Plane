@@ -153,12 +153,44 @@ bool is_fail_safe_direction(OperatingMode from, OperatingMode to) noexcept {
   if (!is_deterioration_mode(to)) {
     return false;
   }
-  return mode_rank(to) > mode_rank(from);
+  if (mode_rank(to) > mode_rank(from)) {
+    return true;
+  }
+  // The table also has deterioration records between the deteriorated modes that the rank
+  // does not order: failover to degraded and isolated to emergency.
+  const ModeTransitionRule* rule = find_mode_transition(from, to);
+  return rule != nullptr && !rule->requires_fresh_evidence && !rule->requires_permission &&
+         !rule->requires_obligation_plan && !rule->requires_post_event_revalidation;
 }
 
 bool is_physical_action(ActionKind kind) noexcept {
   return kind != ActionKind::revalidate_evidence;
 }
+
+namespace {
+
+bool is_defined_action(ActionKind kind) noexcept {
+  switch (kind) {
+    case ActionKind::open_breaker:
+    case ActionKind::close_breaker:
+    case ActionKind::transfer_source:
+    case ActionKind::set_load_limit:
+    case ActionKind::enter_maintenance:
+    case ActionKind::exit_maintenance:
+    case ActionKind::declare_emergency:
+    case ActionKind::clear_emergency:
+    case ActionKind::isolate_bus:
+    case ActionKind::restore_bus:
+    case ActionKind::shed_load_group:
+    case ActionKind::restore_load_group:
+    case ActionKind::restore_normal:
+    case ActionKind::revalidate_evidence:
+      return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 Status validate_intent_structure(const ActionIntent& intent, const Limits& limits) {
   static_cast<void>(limits);
@@ -167,6 +199,10 @@ Status validate_intent_structure(const ActionIntent& intent, const Limits& limit
   }
   if (intent.target.empty()) {
     return Status::failure(ErrorCode::invalid_argument, "action target is not set");
+  }
+  if (!is_defined_action(intent.kind)) {
+    return Status::failure(ErrorCode::invalid_argument,
+                           "action kind is not one of the defined kinds");
   }
   // Declared demand bound. This is a documented physical bound, not a policy: a
   // request above one terawatt is refused as malformed rather than clamped, so a
@@ -332,6 +368,22 @@ std::string_view subject_kind_text(SubjectKind kind) noexcept {
 
 }  // namespace
 
+namespace {
+
+// Explanations are free text. A line break in one would start a line that looks like another
+// step, so control characters are shown as spaces.
+std::string one_line(std::string text) {
+  for (char& character : text) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte < 0x20 || byte == 0x7F) {
+      character = ' ';
+    }
+  }
+  return text;
+}
+
+}  // namespace
+
 std::string describe_decision(const AuthorizationDecision& decision, const Limits& limits) {
   std::string out;
   out.reserve(256);
@@ -365,10 +417,11 @@ std::string describe_decision(const AuthorizationDecision& decision, const Limit
     out.push_back(' ');
     out.append(subject_kind_text(step.subject.kind));
     out.push_back(':');
-    out.append(step.subject.id.substr(0, limits.max_identifier_length));
+    // Never cut: a cut identity names another subject.
+    out.append(one_line(step.subject.id));
     if (!step.detail.empty()) {
       out.append(" | ");
-      out.append(step.detail.substr(0, limits.max_explanation_detail_bytes));
+      out.append(one_line(step.detail.substr(0, limits.max_explanation_detail_bytes)));
     }
     out.push_back('\n');
     ++emitted;

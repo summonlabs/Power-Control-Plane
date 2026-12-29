@@ -175,7 +175,8 @@ current binding.
 ## Building
 
 Requirements: CMake 3.21 or newer and a C++20 compiler. The exercised platform is
-Windows with MSVC (Visual Studio 2022, toolset 19.44).
+Windows with MSVC (Visual Studio 2022, toolset 19.44), GCC 14.2 and Clang 19.1
+(MinGW-w64).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -216,7 +217,10 @@ target_link_libraries(my_target PRIVATE PowerControlPlane::power_control_plane)
 `pcp` is a thin driver: every verb calls the same `ControlPlane` API an embedding
 process would call, so there is no path that bypasses the policy and interlock engine.
 Exit codes are `0` accepted or replayed, `1` usage or input error, `2` refused by the
-control plane, and `3` store or integrity failure.
+control plane, and `3` store or integrity failure. A result that cannot be printed is a
+failure as well. The whole command line is checked before the store is opened: a usage
+error, which includes an unknown, misplaced, or repeated option, touches no store. Only
+`init` creates one.
 
 ```
 pcp --store <path> [--read-only] [--retain N] <verb> [options]
@@ -236,12 +240,16 @@ administration (takes writer authority automatically)
                   [--target <t>]... [--explain <text>]     |    interlocks clear <id>
   obligations set <id> --source <src> --authority <ref> ...  |    obligations remove <id>
   commitments set <id> --source <src> --authority <ref> --kw <n> [--target <t>]...
+  commitments remove <id>
   permissions grant --kind <k>... [--target <t>]... [--uses N] [--generations N]
                     [--revisions N] [--authority <ref>]
   permissions revoke <id> | permissions retire <id> <state>
   attempt --action <id> --kind <k> --target <t> [--load-kw N]
           [--adapter <behaviour>] [--verifier <behaviour>]
 ```
+
+`--retain` takes 2 to 16 publications. Without `--verifier` the second, independent
+simulated adapter that verifies an attempt sees what the scripted `--adapter` did.
 
 Two behaviours are worth calling out because they are the engine showing through the
 tool:
@@ -250,10 +258,13 @@ tool:
   The assertion is itself a mutation, so the tool publishes a revalidation and then
   runs the verb with the asserted evidence in force for that process. Without it, every
   evidence-dependent verb is refused, because a fresh process has no revalidated
-  evidence. The tool never invents freshness on the operator's behalf.
-* `--key <hex>` sets an explicit idempotency key. The default is derived from the verb
-  and its arguments, so re-running the exact same command replays the committed result
-  rather than executing twice.
+  evidence. The tool never invents freshness on the operator's behalf. An
+  `--expect-revision <n>` names the revision before the assertion.
+* `--key <hex>` sets an explicit idempotency key for the verb, never for the assertion of
+  evidence. The default is derived from the verb and all its arguments, so re-running the
+  exact same command replays the committed result rather than executing twice, and a
+  command that differs in any argument is a new one. To execute the same command a second
+  time, give it a new key.
 
 An evidence spec is
 `source:kind:generation:revision:epoch:incarnation-hex:digest-hex`.
@@ -278,13 +289,17 @@ Everything below was executed on the machine described in the benchmark section.
 * **Release and Debug builds.** `/W4 /WX /permissive- /utf-8 /Zc:__cplusplus` for the
   library, the tool, the examples, the benchmark, and every test target. Both
   configurations build warning-free and pass the full suite.
-* **Eighteen registered CTest cases**: four examples plus fourteen proof-obligation
+* **42 registered CTest cases**: the contract programs below, four examples, and the
+  fourteen proof-obligation
   suites covering identity and canonical encoding, model rules and fail-closed
   semantics, authority and precedence, idempotency and retention, the attempt
   lifecycle, durable persistence and malformed-input rejection, path safety, recovery,
   deterministic replay, concurrency, adversarial and boundary-shaped input, seeded
   randomized state-machine invariants, real multiprocess and crash injection, and the
   command line tool. No test carries a timeout.
+* **24 contract programs with 198 cases** in `tests/contract/`, one program for each
+  subject of this document. Each case runs alone with
+  `test_contract_<subject> --case <name>`.
 * **Multiprocess proof.** A live writer refuses a second process with
   `lock_unavailable`; a process that dies while holding writer authority releases the
   lock to the kernel and the successor's epoch advances; a child that cannot publish
@@ -342,13 +357,13 @@ Recorded on the reference host (Windows, NTFS, MSVC 19.44, Release, scale 1):
 
 | Scenario | Label | Completed | Wall | Per operation | Throughput |
 | --- | --- | --- | --- | --- | --- |
-| canonical encode + SHA-256 | REAL | 2000 ops | 0.032 s | 16.15 us/op | 61927 ops/s |
-| evaluate_action (no publish) | REAL | 5000 ops | 0.076 s | 15.15 us/op | 65991 ops/s |
-| authorize_action + durable commit | REAL | 200 ops | 4.494 s | 22470 us/op | 44.5 ops/s |
-| mode transition + durable commit | REAL | 200 ops | 5.358 s | 26790 us/op | 37.3 ops/s |
-| attempt lifecycle (6 commits) | REAL | 40 ops | 4.050 s | 101261 us/op | 9.9 ops/s |
-| verify_store integrity check | REAL | 50 ops | 0.067 s | 1337 us/op | 748 ops/s |
-| verify_replay deterministic replay | REAL | 20 ops | 0.698 s | 34883 us/op | 28.7 ops/s |
+| canonical encode + SHA-256 | REAL | 2000 ops | 0.028 s | 14.01 us/op | 71387 ops/s |
+| evaluate_action (no publish) | REAL | 5000 ops | 0.046 s | 9.28 us/op | 107783 ops/s |
+| authorize_action + durable commit | REAL | 200 ops | 2.976 s | 14881 us/op | 67.2 ops/s |
+| mode transition + durable commit | REAL | 200 ops | 3.344 s | 16720 us/op | 59.8 ops/s |
+| attempt lifecycle (5 commits) | REAL | 40 ops | 3.500 s | 87499 us/op | 11.4 ops/s |
+| verify_store integrity check | REAL | 50 ops | 0.113 s | 2251 us/op | 444 ops/s |
+| verify_replay deterministic replay | REAL | 20 ops | 0.835 s | 41767 us/op | 23.9 ops/s |
 
 The durable cost is dominated by the required durable flushes: three per publication
 (staging content, head marker, authority fence) plus read-back verification. Facility
@@ -357,9 +372,10 @@ weighted towards provable recovery rather than throughput.
 
 ## Remaining limitations
 
-* **Windows/MSVC is the only verified platform.** POSIX branches for the lock, file
-  I/O, directory listing, and process handling are implemented and structurally sound
-  but were not built or executed in this environment. Portable is not claimed as proven.
+* **Windows is the only verified platform.** MSVC, GCC and Clang were run there. POSIX
+  branches for the lock, file I/O, directory listing, and process handling are implemented
+  and compile for Linux, but were not executed in this environment. Portable is not claimed
+  as proven.
 * **No hardware validation.** The adapter boundary, the simulator, and the safety
   semantics are validated; nothing has been connected to electrical equipment.
 * **The retry window is bounded by configuration.** The committed-operation index and

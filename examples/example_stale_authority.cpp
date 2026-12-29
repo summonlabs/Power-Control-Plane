@@ -36,8 +36,8 @@ int run(const std::string& root) {
   auto boot_key = IdempotencyKey::derive("stale/bootstrap");
   auto booted = plane.value().bootstrap(lease.value(), facility.value(), OperatingMode::normal,
                                         topology.value(), boot_key.value());
-  if (!booted.has_value()) {
-    return fail(booted.error().describe());
+  if (!committed(booted)) {
+    return fail(reason(booted));
   }
 
   auto policy = make_baseline_policy(PolicyRevision(1), limits);
@@ -48,16 +48,16 @@ int run(const std::string& root) {
   }
   auto policy_decision =
       plane.value().rebind_policy(lease.value(), policy.value(), policy_request.value());
-  if (!policy_decision.has_value()) {
-    return fail(policy_decision.error().describe());
+  if (!committed(policy_decision)) {
+    return fail(reason(policy_decision));
   }
 
   state = plane.value().snapshot();
   auto revalidate_request = make_request(state.value().state(), "stale/revalidate");
   auto revalidated = plane.value().revalidate(lease.value(), topology.value(),
                                               revalidate_request.value());
-  if (!revalidated.has_value()) {
-    return fail(revalidated.error().describe());
+  if (!committed(revalidated)) {
+    return fail(reason(revalidated));
   }
 
   heading("permission");
@@ -75,8 +75,8 @@ int run(const std::string& root) {
   auto grant_request = make_request(state.value().state(), "stale/permission");
   auto grant_decision =
       plane.value().grant_permission(lease.value(), grant, grant_request.value());
-  if (!grant_decision.has_value()) {
-    return fail(grant_decision.error().describe());
+  if (!committed(grant_decision)) {
+    return fail(reason(grant_decision));
   }
   show_decision(limits, grant_decision.value());
 
@@ -147,8 +147,8 @@ int run(const std::string& root) {
   auto interlock_request = make_request(state.value().state(), "stale/interlock");
   auto interlock_decision =
       plane.value().record_interlock(lease.value(), interlock, interlock_request.value());
-  if (!interlock_decision.has_value()) {
-    return fail(interlock_decision.error().describe());
+  if (!committed(interlock_decision)) {
+    return fail(reason(interlock_decision));
   }
   show_decision(limits, interlock_decision.value());
 
@@ -168,8 +168,8 @@ int run(const std::string& root) {
   auto permissive_request = make_request(state.value().state(), "stale/permissive-policy");
   auto permissive_decision = plane.value().rebind_policy(lease.value(), permissive_policy.value(),
                                                          permissive_request.value());
-  if (!permissive_decision.has_value()) {
-    return fail(permissive_decision.error().describe());
+  if (!committed(permissive_decision)) {
+    return fail(reason(permissive_decision));
   }
   show_decision(limits, permissive_decision.value());
 
@@ -244,6 +244,9 @@ int run(const std::string& root) {
   line("store integrity ok: " + std::string(integrity.value().ok ? "yes" : "no"));
   line("deterministic replay ok: " + std::string(replay.value().ok ? "yes" : "no") +
        " steps=" + std::to_string(replay.value().steps_checked));
+  if (!integrity.value().ok || !replay.value().ok) {
+    return fail("the store did not verify");
+  }
   static_cast<void>(plane.value().release_writer(third.value()));
   plane.value().close();
   return 0;
@@ -252,10 +255,10 @@ int run(const std::string& root) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string root = argc > 1 ? argv[1] : "example-stale-authority-store";
+  const std::filesystem::path root = path_argument(argc > 1 ? argv[1] : "example-stale-authority-store");
   std::error_code error;
   std::filesystem::remove_all(root, error);
-  const int code = run(root);
+  const int code = run(utf8(root));
   std::filesystem::remove_all(root, error);
   return code;
 }

@@ -96,4 +96,14 @@ class StateEditor {
                                        std::uint64_t& attempts_removed,
                                        std::uint64_t& replay_records_removed);
 
+// Applies a transition that was already published, for deterministic replay.
+// "state" is the publication before it and "published" the one it produced.
+//
+// apply_transition judges a new request; this reproduces an old one. It accepts what
+// was published before apply_transition learned to refuse it, and it retires history
+// by the bounds the publication was made with, which its own collections show,
+// because an operator may have raised Limits since.
+[[nodiscard]] Status replay_transition(FacilityState& state, const TransitionRecord& record,
+                                       const FacilityState& published, const Limits& limits);
+
 }  // namespace power_control_plane::detail

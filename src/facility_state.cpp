@@ -16,7 +16,7 @@ using detail::write_text;
 Status encode_mode_history(CanonicalWriter& writer, const std::vector<ModeHistoryEntry>& entries,
                            const Limits& limits) {
   return write_list(writer, entries, limits.max_mode_history,
-                    [&limits](CanonicalWriter& out, const ModeHistoryEntry& entry) -> Status {
+                    [](CanonicalWriter& out, const ModeHistoryEntry& entry) -> Status {
                       out.u64(entry.generation.value());
                       out.u64(entry.revision.value());
                       PCP_TRY_STATUS(detail::write_enum(out, entry.from));
@@ -32,7 +32,7 @@ Result<std::vector<ModeHistoryEntry>> decode_mode_history(CanonicalReader& reade
                                                           const Limits& limits) {
   return read_list<ModeHistoryEntry>(
       reader, limits.max_mode_history, "mode history",
-      [&limits](CanonicalReader& in) -> Result<ModeHistoryEntry> {
+      [](CanonicalReader& in) -> Result<ModeHistoryEntry> {
         auto generation = in.u64();
         if (!generation.has_value()) {
           return generation.error();
@@ -83,7 +83,7 @@ Status encode_transition_log(CanonicalWriter& writer,
                       out.digest(entry.key.digest());
                       out.digest(entry.previous_state_digest);
                       out.u64(entry.tick.value());
-                      PCP_TRY_STATUS(out.bytes(entry.payload, limits.max_text_field_bytes * 16));
+                      PCP_TRY_STATUS(out.bytes(entry.payload, transition_payload_bound(limits)));
                       return Status::success();
                     });
 }
@@ -121,7 +121,7 @@ Result<std::vector<TransitionLogEntry>> decode_transition_log(CanonicalReader& r
         if (!tick.has_value()) {
           return tick.error();
         }
-        auto payload = in.bytes(limits.max_text_field_bytes * 16);
+        auto payload = in.bytes(transition_payload_bound(limits));
         if (!payload.has_value()) {
           return payload.error();
         }
@@ -481,6 +481,11 @@ Result<FacilityState> FacilityState::decode(CanonicalReader& reader, const Limit
   state.attempts_ = std::move(attempts).value();
   state.operation_index_.clear();
   for (CommittedOperation& entry : operations.value()) {
+    if (!state.operation_index_.empty() &&
+        entry.key < state.operation_index_.rbegin()->first) {
+      return Error(ErrorCode::corrupt_store,
+                   "committed operations are not in canonical order");
+    }
     const auto inserted = state.operation_index_.emplace(entry.key, std::move(entry));
     if (!inserted.second) {
       return Error(ErrorCode::corrupt_store,
@@ -588,7 +593,7 @@ Bytes FacilityState::encode(const Limits& limits) const {
 }
 
 Digest FacilityState::canonical_digest() const {
-  const Bytes bytes = encode(Limits::defaults());
+  const Bytes bytes = encode(detail::digest_limits());
   return sha256_domain(kStateDigestDomain, bytes.data(), bytes.size());
 }
 

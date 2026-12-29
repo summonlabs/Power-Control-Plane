@@ -13,12 +13,27 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <shellapi.h>
+#endif
 
 #include "power_control_plane/engine.hpp"
 #include "power_control_plane/version.hpp"
@@ -41,11 +56,6 @@ inline std::string operator+(const std::string& left, std::string_view right) {
   out.append(right);
   return out;
 }
-inline std::string operator+(std::string_view left, const std::string& right) {
-  std::string out(left);
-  out.append(right);
-  return out;
-}
 inline std::string operator+(const char* left, std::string_view right) {
   std::string out(left);
   out.append(right);
@@ -56,27 +66,32 @@ inline std::string operator+(std::string_view left, const char* right) {
   out.append(right);
   return out;
 }
-inline std::string operator+(std::string_view left, std::string_view right) {
-  std::string out(left);
-  out.append(right);
-  return out;
+
+// The options that stand alone. Every other option takes a value.
+bool is_flag(std::string_view name) {
+  return name == "read-only" || name == "replay" || name == "no-continuity" || name == "retired";
 }
 
 class ArgReader {
  public:
-  ArgReader(std::vector<std::string> arguments) {
+  ArgReader(std::string verb, const std::vector<std::string>& arguments)
+      : verb_(std::move(verb)) {
     for (std::size_t index = 0; index < arguments.size(); ++index) {
       const std::string& argument = arguments[index];
       if (argument.size() > 2 && argument[0] == '-' && argument[1] == '-') {
         std::string name = argument.substr(2);
-        std::string inline_value;
         const std::size_t equals = name.find('=');
         if (equals != std::string::npos) {
-          inline_value = name.substr(equals + 1);
+          std::string inline_value = name.substr(equals + 1);
           name = name.substr(0, equals);
+          if (is_flag(name)) {
+            problem_ = "--" + name + " takes no value";
+          }
+          options_[name].push_back(std::move(inline_value));
+          continue;
         }
-        if (!inline_value.empty()) {
-          options_[name].push_back(inline_value);
+        if (is_flag(name)) {
+          options_[name].push_back(std::string());
           continue;
         }
         if (index + 1 < arguments.size() && arguments[index + 1].rfind("--", 0) != 0) {
@@ -84,6 +99,8 @@ class ArgReader {
           ++index;
           continue;
         }
+        problem_ = "--" + name + " needs a value (--" + name +
+                   "=<value> when the value begins with two dashes)";
         options_[name].push_back(std::string());
         continue;
       }
@@ -109,17 +126,104 @@ class ArgReader {
     return position->second;
   }
   [[nodiscard]] const std::vector<std::string>& positional() const { return positional_; }
+  [[nodiscard]] const std::string& verb() const { return verb_; }
+  [[nodiscard]] const std::map<std::string, std::vector<std::string>>& options() const {
+    return options_;
+  }
+  // What is wrong with the words themselves; empty when nothing is.
+  [[nodiscard]] const std::string& problem() const { return problem_; }
+
+  // The verb and all its arguments as one unambiguous text, whatever the order of the
+  // options. Where the store lies and how it is opened is not part of the command.
+  [[nodiscard]] std::string command_text() const {
+    std::string out = "pcp/command/v1";
+    const auto add = [&out](std::string_view piece) {
+      out.push_back('/');
+      out.append(std::to_string(piece.size()));
+      out.push_back(':');
+      out.append(piece);
+    };
+    add(verb_);
+    for (const std::string& word : positional_) {
+      add(word);
+    }
+    for (const auto& [name, values] : options_) {
+      if (name == "store" || name == "retain" || name == "read-only" || name == "key") {
+        continue;
+      }
+      for (const std::string& value : values) {
+        add("--" + name);
+        add(value);
+      }
+    }
+    return out;
+  }
 
  private:
+  std::string verb_;
   std::map<std::string, std::vector<std::string>> options_;
   std::vector<std::string> positional_;
+  std::string problem_;
 };
 
-void print_line(const std::string& text) { std::cout << text << '\n'; }
+// One line stays one line: a control character of a recorded text is shown, not obeyed.
+std::string one_line(std::string_view text) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size());
+  for (const char character : text) {
+    const auto raw = static_cast<unsigned char>(character);
+    if (raw == '\n') {
+      out.append("\\n");
+    } else if (raw < 0x20 || raw == 0x7F) {
+      out.append("\\x");
+      out.push_back(kHex[raw >> 4]);
+      out.push_back(kHex[raw & 0x0F]);
+    } else {
+      out.push_back(character);
+    }
+  }
+  return out;
+}
+
+void print_line(const std::string& text) { std::cout << one_line(text) << '\n'; }
 
 void print_error(const std::string& text) { std::cerr << "pcp: " << text << '\n'; }
 
 std::string unsigned_text(std::uint64_t value) { return std::to_string(value); }
+
+// An argument the tool cannot use is a usage error whatever code the library gives it.
+int report_input_error(const Error& error) {
+  print_error(error.describe());
+  return kExitUsage;
+}
+
+// Decimal digits and nothing else: no sign, no blank, no unit, and at most `largest`.
+Result<std::uint64_t> parse_number(std::string_view what, std::string_view text,
+                                   std::uint64_t largest) {
+  std::uint64_t value = 0;
+  bool valid = !text.empty();
+  for (const char character : text) {
+    if (character < '0' || character > '9') {
+      valid = false;
+      break;
+    }
+    const auto digit = static_cast<std::uint64_t>(character - '0');
+    if (digit > largest || value > (largest - digit) / 10) {
+      valid = false;
+      break;
+    }
+    value = value * 10 + digit;
+  }
+  if (!valid) {
+    return Error(ErrorCode::invalid_argument,
+                 std::string(what) + " must be a decimal number between 0 and " +
+                     unsigned_text(largest));
+  }
+  return value;
+}
+
+constexpr std::uint64_t kLargestNumber = std::numeric_limits<std::uint64_t>::max();
 
 Result<EvidenceRef> parse_evidence_spec(std::string_view spec) {
   // source:kind:generation:revision:epoch:incarnation:digest
@@ -144,9 +248,19 @@ Result<EvidenceRef> parse_evidence_spec(std::string_view spec) {
   if (!kind.has_value()) {
     return kind.error();
   }
-  auto generation = std::stoull(parts[2]);
-  auto revision = std::stoull(parts[3]);
-  auto epoch = std::stoull(parts[4]);
+  auto generation = parse_number("the generation of an evidence reference", parts[2],
+                                 kLargestNumber);
+  auto revision = parse_number("the revision of an evidence reference", parts[3], kLargestNumber);
+  auto epoch = parse_number("the epoch of an evidence reference", parts[4], kLargestNumber);
+  if (!generation.has_value()) {
+    return generation.error();
+  }
+  if (!revision.has_value()) {
+    return revision.error();
+  }
+  if (!epoch.has_value()) {
+    return epoch.error();
+  }
   auto incarnation = ControllerIncarnation::from_hex(parts[5]);
   if (!incarnation.has_value()) {
     return incarnation.error();
@@ -158,9 +272,9 @@ Result<EvidenceRef> parse_evidence_spec(std::string_view spec) {
   EvidenceRef reference;
   reference.source = source.value();
   reference.kind = kind.value();
-  reference.generation = EvidenceGeneration(generation);
-  reference.revision = EvidenceRevision(revision);
-  reference.epoch = ControllerEpoch(epoch);
+  reference.generation = EvidenceGeneration(generation.value());
+  reference.revision = EvidenceRevision(revision.value());
+  reference.epoch = ControllerEpoch(epoch.value());
   reference.incarnation = incarnation.value();
   reference.content_digest = digest.value();
   return reference;
@@ -204,9 +318,95 @@ std::string describe_evidence(const EvidenceBinding& binding) {
   return out;
 }
 
-Result<MutationRequest> build_request(const ControlPlane& plane, const ArgReader& reader,
-                                      std::string_view default_key_seed) {
-  auto snapshot = plane.snapshot();
+// The options every verb understands, checked before a store is touched.
+struct Common {
+  std::string store;
+  std::optional<std::size_t> retained;
+  bool read_only = false;
+  // The evidence --evidence asserts, when there is any.
+  bool asserts_evidence = false;
+  EvidenceBinding evidence;
+  std::optional<std::uint64_t> expected_generation;
+  std::optional<std::uint64_t> expected_revision;
+  std::optional<std::uint64_t> expected_policy;
+  std::optional<Digest> expected_evidence;
+  bool explicit_key = false;
+  IdempotencyKey key;
+};
+
+Result<Common> read_common(const ArgReader& reader) {
+  Common common;
+  common.store = reader.value("store").value_or(std::string());
+  if (common.store.empty()) {
+    return Error(ErrorCode::invalid_argument, "--store <path> is required");
+  }
+  common.read_only = reader.has("read-only");
+  const auto retained = reader.value("retain");
+  if (retained.has_value()) {
+    const std::size_t most = Limits::defaults().max_retained_generations;
+    auto count = parse_number("--retain", retained.value(), most);
+    if (!count.has_value()) {
+      return count.error();
+    }
+    if (count.value() < 2) {
+      return Error(ErrorCode::invalid_argument,
+                   "--retain must be at least 2: a replay needs a predecessor");
+    }
+    common.retained = static_cast<std::size_t>(count.value());
+  }
+  common.asserts_evidence = reader.has("evidence");
+  auto evidence = parse_evidence_list(reader.values("evidence"), Limits::defaults());
+  if (!evidence.has_value()) {
+    return evidence.error();
+  }
+  common.evidence = std::move(evidence).value();
+  const auto expect = [&reader](std::string_view name,
+                                std::optional<std::uint64_t>& target) -> Status {
+    const auto expected = reader.value(name);
+    if (expected.has_value()) {
+      auto number = parse_number("--" + name, expected.value(), kLargestNumber);
+      if (!number.has_value()) {
+        return Status(number.error());
+      }
+      target = number.value();
+    }
+    return Status::success();
+  };
+  PCP_TRY_STATUS(expect("expect-generation", common.expected_generation));
+  PCP_TRY_STATUS(expect("expect-revision", common.expected_revision));
+  PCP_TRY_STATUS(expect("expect-policy", common.expected_policy));
+  const auto expected_evidence = reader.value("expect-evidence");
+  if (expected_evidence.has_value()) {
+    auto digest = Digest::from_hex(expected_evidence.value());
+    if (!digest.has_value()) {
+      return digest.error();
+    }
+    common.expected_evidence = digest.value();
+  }
+  const auto key = reader.value("key");
+  common.explicit_key = key.has_value();
+  auto parsed = key.has_value() ? IdempotencyKey::from_hex(key.value())
+                                : IdempotencyKey::derive(reader.command_text());
+  if (!parsed.has_value()) {
+    return parsed.error();
+  }
+  if (parsed.value().is_zero()) {
+    return Error(ErrorCode::invalid_argument,
+                 "the zero key means that there is no key, so it cannot be given");
+  }
+  common.key = parsed.value();
+  return common;
+}
+
+struct PlaneHandle {
+  ControlPlane plane;
+  std::optional<WriterLease> lease;
+  // True when --evidence was published before the verb.
+  bool asserted = false;
+};
+
+Result<MutationRequest> build_request(const PlaneHandle& handle, const Common& common) {
+  auto snapshot = handle.plane.snapshot();
   if (!snapshot.has_value()) {
     return snapshot.error();
   }
@@ -215,46 +415,30 @@ Result<MutationRequest> build_request(const ControlPlane& plane, const ArgReader
   request.planned.revision = snapshot.value().revision();
   request.planned.policy_revision = snapshot.value().policy_revision();
   request.planned.evidence_digest = snapshot.value().evidence().digest();
-  const auto expected_generation = reader.value("expect-generation");
-  if (expected_generation.has_value()) {
-    request.planned.generation = ControlGeneration(std::stoull(expected_generation.value()));
+  if (common.expected_generation.has_value()) {
+    request.planned.generation = ControlGeneration(*common.expected_generation);
   }
-  const auto expected_revision = reader.value("expect-revision");
-  if (expected_revision.has_value()) {
-    request.planned.revision = StateRevision(std::stoull(expected_revision.value()));
+  // An assertion of evidence was itself planned against the expected revision and moved
+  // it on, so the verb is planned against the revision the assertion published.
+  if (common.expected_revision.has_value() && !handle.asserted) {
+    request.planned.revision = StateRevision(*common.expected_revision);
   }
-  const auto expected_policy = reader.value("expect-policy");
-  if (expected_policy.has_value()) {
-    request.planned.policy_revision = PolicyRevision(std::stoull(expected_policy.value()));
+  if (common.expected_policy.has_value()) {
+    request.planned.policy_revision = PolicyRevision(*common.expected_policy);
   }
-  const auto expected_evidence = reader.value("expect-evidence");
-  if (expected_evidence.has_value()) {
-    auto digest = Digest::from_hex(expected_evidence.value());
-    if (!digest.has_value()) {
-      return digest.error();
-    }
-    request.planned.evidence_digest = digest.value();
+  if (common.expected_evidence.has_value()) {
+    request.planned.evidence_digest = *common.expected_evidence;
   }
-  const auto key = reader.value("key");
-  if (key.has_value()) {
-    auto parsed = IdempotencyKey::from_hex(key.value());
-    if (!parsed.has_value()) {
-      return parsed.error();
-    }
-    request.key = parsed.value();
-  } else {
-    auto derived = IdempotencyKey::derive(default_key_seed);
-    if (!derived.has_value()) {
-      return derived.error();
-    }
-    request.key = derived.value();
-  }
+  request.key = common.key;
   return request;
 }
 
-struct PlaneHandle {
-  ControlPlane plane;
-  std::optional<WriterLease> lease;
+// How a verb uses the store.
+enum class Access {
+  inspect,     // reads; the store has to exist
+  administer,  // takes writer authority; the store has to exist
+  revalidate,  // the same, and the verb itself publishes the evidence
+  create,      // the same, and the store may be new
 };
 
 // Opens the store and, when required, takes writer authority.
@@ -265,33 +449,34 @@ struct PlaneHandle {
 // asserted evidence in force for this process. Without it, every verb that depends on
 // evidence freshness is refused, which is the fail-closed behaviour the library
 // documents; the tool never invents freshness on the operator behalf.
-Result<PlaneHandle> open_plane(const ArgReader& reader, bool need_writer) {
-  const auto store = reader.value("store");
-  if (!store.has_value()) {
-    return Error(ErrorCode::invalid_argument, "--store <path> is required");
-  }
+Result<PlaneHandle> open_plane(const Common& common, Access access) {
   EngineOptions options;
-  const auto retained = reader.value("retain");
-  if (retained.has_value()) {
-    options.retained_publications = static_cast<std::size_t>(std::stoull(retained.value()));
+  if (common.retained.has_value()) {
+    options.retained_publications = *common.retained;
+  } else if (access == Access::inspect) {
+    // Looking at a store retires nothing an earlier command was told to retain.
+    options.retained_publications = Limits::defaults().max_retained_generations;
   }
-  const std::vector<std::string> evidence_specs = reader.values("evidence");
-  const bool assert_evidence = !evidence_specs.empty();
-  const bool read_only = reader.has("read-only");
-  if (read_only && (need_writer || assert_evidence)) {
-    return Error(ErrorCode::invalid_argument,
-                 "this verb mutates authoritative state and cannot run with --read-only");
+  PlaneHandle handle;
+  if (access != Access::create) {
+    // Only init makes a store: a mistyped path is an error, not a new empty facility.
+    auto existing = ControlPlane::open(common.store, StoreOpenMode::read_only, options);
+    if (!existing.has_value()) {
+      return existing.error();
+    }
+    if (common.read_only) {
+      handle.plane = std::move(existing).value();
+      return handle;
+    }
   }
-  auto plane = ControlPlane::open(store.value(),
-                                  read_only ? StoreOpenMode::read_only
-                                            : StoreOpenMode::read_write,
-                                  options);
+  auto plane = ControlPlane::open(common.store, StoreOpenMode::read_write, options);
   if (!plane.has_value()) {
     return plane.error();
   }
-  PlaneHandle handle;
   handle.plane = std::move(plane).value();
-  if (need_writer || assert_evidence) {
+  const bool asserts = common.asserts_evidence &&
+                       (access == Access::inspect || access == Access::administer);
+  if (access != Access::inspect || asserts) {
     auto lease = handle.plane.acquire_writer();
     if (!lease.has_value()) {
       return lease.error();
@@ -299,19 +484,26 @@ Result<PlaneHandle> open_plane(const ArgReader& reader, bool need_writer) {
     handle.lease = lease.value();
   }
   // A store that has never been bootstrapped has no authoritative generation to
-  // revalidate against, so the supplied evidence is left for the bootstrap verb to
-  // publish as the facility initial binding.
-  auto existing = handle.plane.snapshot();
-  if (assert_evidence && existing.has_value()) {
-    auto binding = parse_evidence_list(evidence_specs, handle.plane.limits());
-    if (!binding.has_value()) {
-      return binding.error();
-    }
-    auto request = build_request(handle.plane, reader, "cli/assert-evidence");
+  // revalidate against, and a command that was already committed is answered from its
+  // record: neither publishes the evidence.
+  auto current = handle.plane.snapshot();
+  if (asserts && current.has_value() &&
+      (access == Access::inspect ||
+       current.value().state().find_operation(common.key) == nullptr)) {
+    auto request = build_request(handle, common);
     if (!request.has_value()) {
       return request.error();
     }
-    auto decision = handle.plane.revalidate(*handle.lease, binding.value(), request.value());
+    // The key belongs to this one assertion. Neither --key nor an earlier assertion may
+    // answer it: the evidence bound since then may be another one.
+    auto key = IdempotencyKey::derive("cli/assert-evidence/" +
+                                      unsigned_text(current.value().revision().value()) + "/" +
+                                      common.evidence.digest().to_hex());
+    if (!key.has_value()) {
+      return key.error();
+    }
+    request.value().key = key.value();
+    auto decision = handle.plane.revalidate(*handle.lease, common.evidence, request.value());
     if (!decision.has_value()) {
       return decision.error();
     }
@@ -320,12 +512,24 @@ Result<PlaneHandle> open_plane(const ArgReader& reader, bool need_writer) {
                    "the evidence assertion was refused by the control plane:\n" +
                        describe_decision(decision.value(), handle.plane.limits()));
     }
+    handle.asserted = true;
   }
   return handle;
 }
 
+// A store that cannot be opened is a store failure, also when it does not exist. Only a
+// refused assertion of evidence is a decision of the control plane.
+int report_open_error(const Error& error) {
+  print_error(error.describe());
+  return error.code() == ErrorCode::denied_by_policy ? kExitRefused : kExitStore;
+}
+
 int report_decision(const AuthorizationDecision& decision, const Limits& limits) {
-  std::cout << describe_decision(decision, limits);
+  AuthorizationDecision printable = decision;
+  for (ExplanationStep& step : printable.steps) {
+    step.detail = one_line(step.detail);
+  }
+  std::cout << describe_decision(printable, limits);
   return decision_committed(decision.outcome) ? kExitOk : kExitRefused;
 }
 
@@ -406,18 +610,17 @@ std::string positional_or_empty(const ArgReader& reader, std::size_t index) {
   return std::string();
 }
 
-int verb_version(const ArgReader& reader) {
-  static_cast<void>(reader);
+int verb_version() {
   print_line(std::string("power control plane ") + std::string(kVersionString));
   print_line("store format version: " + unsigned_text(kStoreFormatVersion));
   print_line("state encoding version: " + unsigned_text(kStateFormatVersion));
   return kExitOk;
 }
 
-int verb_state(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
+int verb_state(const Common& common) {
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto status = handle.value().plane.status();
   if (!status.has_value()) {
@@ -448,12 +651,12 @@ int verb_state(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_mode(const ArgReader& reader) {
+int verb_mode(const ArgReader& reader, const Common& common) {
   const std::string sub = positional_or_empty(reader, 0);
   if (sub != "set") {
-    auto handle = open_plane(reader, false);
+    auto handle = open_plane(common, Access::inspect);
     if (!handle.has_value()) {
-      return report_error(handle.error());
+      return report_open_error(handle.error());
     }
     auto snapshot = handle.value().plane.snapshot();
     if (!snapshot.has_value()) {
@@ -461,10 +664,6 @@ int verb_mode(const ArgReader& reader) {
     }
     print_line(std::string(to_string(snapshot.value().mode())));
     return kExitOk;
-  }
-  auto handle = open_plane(reader, true);
-  if (!handle.has_value()) {
-    return report_error(handle.error());
   }
   const std::string target_text = positional_or_empty(reader, 1);
   auto target = parse_mode(target_text);
@@ -475,7 +674,7 @@ int verb_mode(const ArgReader& reader) {
   }
   auto authority = AuthorityReference::parse(reader.value("authority").value_or("operator"));
   if (!authority.has_value()) {
-    return report_error(authority.error());
+    return report_input_error(authority.error());
   }
   ModeTransitionRequest request;
   request.target = target.value();
@@ -488,25 +687,31 @@ int verb_mode(const ArgReader& reader) {
     }
     auto obligation = ObligationId::parse(suspension.substr(0, separator));
     if (!obligation.has_value()) {
-      return report_error(obligation.error());
+      return report_input_error(obligation.error());
     }
     auto reference = AuthorityReference::parse(suspension.substr(separator + 1));
     if (!reference.has_value()) {
-      return report_error(reference.error());
-    }
-    auto current = handle.value().plane.snapshot();
-    if (!current.has_value()) {
-      return report_error(current.error());
+      return report_input_error(reference.error());
     }
     ObligationSuspension entry;
     entry.obligation = obligation.value();
     entry.record.authority = reference.value();
-    entry.record.generation = current.value().generation();
-    entry.record.tick = current.value().tick();
     entry.record.reason = "suspended by operator request";
     request.suspensions.push_back(std::move(entry));
   }
-  auto built = build_request(handle.value().plane, reader, "mode-set/" + target_text);
+  auto handle = open_plane(common, Access::administer);
+  if (!handle.has_value()) {
+    return report_open_error(handle.error());
+  }
+  auto current = handle.value().plane.snapshot();
+  if (!current.has_value()) {
+    return report_error(current.error());
+  }
+  for (ObligationSuspension& entry : request.suspensions) {
+    entry.record.generation = current.value().generation();
+    entry.record.tick = current.value().tick();
+  }
+  auto built = build_request(handle.value(), common);
   if (!built.has_value()) {
     return report_error(built.error());
   }
@@ -519,12 +724,12 @@ int verb_mode(const ArgReader& reader) {
   return report_decision(decision.value(), handle.value().plane.limits());
 }
 
-int verb_authority(const ArgReader& reader) {
+int verb_authority(const ArgReader& reader, const Common& common) {
   const std::string sub = positional_or_empty(reader, 0);
   if (sub == "acquire") {
-    auto handle = open_plane(reader, true);
+    auto handle = open_plane(common, Access::administer);
     if (!handle.has_value()) {
-      return report_error(handle.error());
+      return report_open_error(handle.error());
     }
     print_line("writer authority acquired at epoch " +
                unsigned_text(handle.value().lease->epoch().value()) + " incarnation " +
@@ -532,9 +737,9 @@ int verb_authority(const ArgReader& reader) {
     return kExitOk;
   }
   if (sub == "release") {
-    auto handle = open_plane(reader, true);
+    auto handle = open_plane(common, Access::administer);
     if (!handle.has_value()) {
-      return report_error(handle.error());
+      return report_open_error(handle.error());
     }
     const Status released = handle.value().plane.release_writer(*handle.value().lease);
     if (!released.ok()) {
@@ -543,9 +748,9 @@ int verb_authority(const ArgReader& reader) {
     print_line("writer authority released");
     return kExitOk;
   }
-  auto handle = open_plane(reader, false);
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   const WriterStatus writer = handle.value().plane.store().writer_status();
   print_line(std::string("writer authority held by this process: ") +
@@ -557,55 +762,60 @@ int verb_authority(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_interlocks(const ArgReader& reader) {
+int verb_interlocks(const ArgReader& reader, const Common& common) {
   const std::string sub = positional_or_empty(reader, 0);
   if (sub == "set") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
     Interlock interlock;
     auto id = InterlockId::parse(positional_or_empty(reader, 1));
     if (!id.has_value()) {
-      return report_error(id.error());
+      return report_input_error(id.error());
     }
     interlock.id = id.value();
     auto source = EvidenceSourceId::parse(reader.value("source").value_or("operator"));
     if (!source.has_value()) {
-      return report_error(source.error());
+      return report_input_error(source.error());
     }
     interlock.source = source.value();
     auto severity = parse_interlock_severity(reader.value("severity").value_or("blocking"));
     if (!severity.has_value()) {
-      return report_error(severity.error());
+      return report_input_error(severity.error());
     }
     interlock.severity = severity.value();
     auto state = parse_interlock_state(reader.value("state").value_or("engaged"));
     if (!state.has_value()) {
-      return report_error(state.error());
+      return report_input_error(state.error());
     }
     interlock.state = state.value();
     for (const std::string& kind : reader.values("kind")) {
       auto parsed = parse_action_kind(kind);
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       interlock.scope_kinds.push_back(parsed.value());
     }
     for (const std::string& target : reader.values("target")) {
       auto parsed = ActionTargetId::parse(target);
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       interlock.scope_targets.push_back(parsed.value());
     }
     interlock.explanation = reader.value("explain").value_or("recorded by the operator");
+    CanonicalWriter encoded;
+    const Status fits = encode_interlock(encoded, interlock, Limits::defaults());
+    if (!fits.ok()) {
+      return report_input_error(fits.error());
+    }
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
     auto current_state = handle.value().plane.snapshot();
     if (!current_state.has_value()) {
       return report_error(current_state.error());
     }
     interlock.declared_generation = current_state.value().generation();
-    auto built = build_request(handle.value().plane, reader, "interlock-set/" + interlock.id.view());
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -617,15 +827,15 @@ int verb_interlocks(const ArgReader& reader) {
     return report_decision(decision.value(), handle.value().plane.limits());
   }
   if (sub == "clear") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
     auto id = InterlockId::parse(positional_or_empty(reader, 1));
     if (!id.has_value()) {
-      return report_error(id.error());
+      return report_input_error(id.error());
     }
-    auto built = build_request(handle.value().plane, reader, "interlock-clear/" + id.value().view());
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -636,9 +846,9 @@ int verb_interlocks(const ArgReader& reader) {
     }
     return report_decision(decision.value(), handle.value().plane.limits());
   }
-  auto handle = open_plane(reader, false);
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto snapshot = handle.value().plane.snapshot();
   if (!snapshot.has_value()) {
@@ -655,36 +865,35 @@ int verb_interlocks(const ArgReader& reader) {
                unsigned_text(interlock.declared_generation.value()) + " updated_generation=" +
                unsigned_text(interlock.updated_generation.value()));
     print_line("  explanation: " + interlock.explanation);
-    print_line("  blocks in scope: " + std::string(interlock_blocks(interlock,
-                                                                    ActionKind::open_breaker,
-                                                                    ActionTargetId{})
-                                                       ? "yes"
-                                                       : "no"));
+    // Asked for an action the interlock covers, not for one it was never meant for.
+    const ActionKind kind = interlock.scope_kinds.empty() ? ActionKind::open_breaker
+                                                          : interlock.scope_kinds.front();
+    const ActionTargetId target = interlock.scope_targets.empty()
+                                      ? ActionTargetId{}
+                                      : interlock.scope_targets.front();
+    print_line("  blocks in scope: " +
+               std::string(interlock_blocks(interlock, kind, target) ? "yes" : "no"));
   }
   return kExitOk;
 }
 
-int verb_obligations(const ArgReader& reader) {
+int verb_obligations(const ArgReader& reader, const Common& common) {
   const std::string sub = positional_or_empty(reader, 0);
   if (sub == "set") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
     ProtectedObligation obligation;
     auto id = ObligationId::parse(positional_or_empty(reader, 1));
     if (!id.has_value()) {
-      return report_error(id.error());
+      return report_input_error(id.error());
     }
     obligation.id = id.value();
     auto source = EvidenceSourceId::parse(reader.value("source").value_or("operator"));
     if (!source.has_value()) {
-      return report_error(source.error());
+      return report_input_error(source.error());
     }
     obligation.authority_source = source.value();
     auto authority = AuthorityReference::parse(reader.value("authority").value_or("operator"));
     if (!authority.has_value()) {
-      return report_error(authority.error());
+      return report_input_error(authority.error());
     }
     obligation.authority_reference = authority.value();
     obligation.continuity_required = !reader.has("no-continuity");
@@ -692,19 +901,27 @@ int verb_obligations(const ArgReader& reader) {
     for (const std::string& kind : reader.values("kind")) {
       auto parsed = parse_action_kind(kind);
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       obligation.scope_kinds.push_back(parsed.value());
     }
     for (const std::string& target : reader.values("target")) {
       auto parsed = ActionTargetId::parse(target);
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       obligation.scope_targets.push_back(parsed.value());
     }
-    auto built =
-        build_request(handle.value().plane, reader, "obligation-set/" + obligation.id.view());
+    CanonicalWriter encoded;
+    const Status fits = encode_obligation(encoded, obligation, Limits::defaults());
+    if (!fits.ok()) {
+      return report_input_error(fits.error());
+    }
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -716,16 +933,15 @@ int verb_obligations(const ArgReader& reader) {
     return report_decision(decision.value(), handle.value().plane.limits());
   }
   if (sub == "remove") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
     auto id = ObligationId::parse(positional_or_empty(reader, 1));
     if (!id.has_value()) {
-      return report_error(id.error());
+      return report_input_error(id.error());
     }
-    auto built =
-        build_request(handle.value().plane, reader, "obligation-remove/" + id.value().view());
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -736,9 +952,9 @@ int verb_obligations(const ArgReader& reader) {
     }
     return report_decision(decision.value(), handle.value().plane.limits());
   }
-  auto handle = open_plane(reader, false);
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto snapshot = handle.value().plane.snapshot();
   if (!snapshot.has_value()) {
@@ -768,27 +984,23 @@ int verb_obligations(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_commitments(const ArgReader& reader) {
+int verb_commitments(const ArgReader& reader, const Common& common) {
   const std::string sub = positional_or_empty(reader, 0);
   if (sub == "set") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
     CapacityCommitment commitment;
     auto id = CapacityCommitmentId::parse(positional_or_empty(reader, 1));
     if (!id.has_value()) {
-      return report_error(id.error());
+      return report_input_error(id.error());
     }
     commitment.id = id.value();
     auto source = EvidenceSourceId::parse(reader.value("source").value_or("operator"));
     if (!source.has_value()) {
-      return report_error(source.error());
+      return report_input_error(source.error());
     }
     commitment.source = source.value();
     auto authority = AuthorityReference::parse(reader.value("authority").value_or("operator"));
     if (!authority.has_value()) {
-      return report_error(authority.error());
+      return report_input_error(authority.error());
     }
     commitment.authority_reference = authority.value();
     const auto kilowatts = reader.value("kw");
@@ -796,26 +1008,48 @@ int verb_commitments(const ArgReader& reader) {
       print_error("commitments set requires --kw <kilowatts>");
       return kExitUsage;
     }
-    commitment.committed_kw = std::stoull(kilowatts.value());
+    auto committed_kw = parse_number("--kw", kilowatts.value(), kLargestNumber);
+    auto evidence_generation = parse_number(
+        "--evidence-generation", reader.value("evidence-generation").value_or("1"), kLargestNumber);
+    auto evidence_revision = parse_number(
+        "--evidence-revision", reader.value("evidence-revision").value_or("1"), kLargestNumber);
+    for (const auto* number : {&committed_kw, &evidence_generation, &evidence_revision}) {
+      if (!number->has_value()) {
+        return report_input_error(number->error());
+      }
+    }
+    commitment.committed_kw = committed_kw.value();
     commitment.active = !reader.has("retired");
     for (const std::string& target : reader.values("target")) {
       auto parsed = ActionTargetId::parse(target);
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       commitment.targets.push_back(parsed.value());
     }
     commitment.evidence.source = commitment.source;
     commitment.evidence.kind = EvidenceKind::power_capacity;
-    commitment.evidence.generation =
-        EvidenceGeneration(std::stoull(reader.value("evidence-generation").value_or("1")));
-    commitment.evidence.revision =
-        EvidenceRevision(std::stoull(reader.value("evidence-revision").value_or("1")));
-    commitment.evidence.incarnation = ControllerIncarnation::generate();
+    commitment.evidence.generation = EvidenceGeneration(evidence_generation.value());
+    commitment.evidence.revision = EvidenceRevision(evidence_revision.value());
     commitment.evidence.content_digest =
         sha256_domain("pcp/cli-commitment/v1", commitment.id.view());
-    auto built =
-        build_request(handle.value().plane, reader, "commitment-set/" + commitment.id.view());
+    // Derived like the digest: the same command again has to say the same.
+    auto incarnation = ControllerIncarnation::from_hex(
+        commitment.evidence.content_digest.to_hex().substr(0, 32));
+    if (!incarnation.has_value()) {
+      return report_input_error(incarnation.error());
+    }
+    commitment.evidence.incarnation = incarnation.value();
+    CanonicalWriter encoded;
+    const Status fits = encode_commitment(encoded, commitment, Limits::defaults());
+    if (!fits.ok()) {
+      return report_input_error(fits.error());
+    }
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -827,16 +1061,15 @@ int verb_commitments(const ArgReader& reader) {
     return report_decision(decision.value(), handle.value().plane.limits());
   }
   if (sub == "remove") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
     auto id = CapacityCommitmentId::parse(positional_or_empty(reader, 1));
     if (!id.has_value()) {
-      return report_error(id.error());
+      return report_input_error(id.error());
     }
-    auto built =
-        build_request(handle.value().plane, reader, "commitment-remove/" + id.value().view());
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -847,21 +1080,17 @@ int verb_commitments(const ArgReader& reader) {
     }
     return report_decision(decision.value(), handle.value().plane.limits());
   }
-  return verb_obligations(reader);
+  return verb_obligations(reader, common);
 }
 
-int verb_permissions(const ArgReader& reader) {
+int verb_permissions(const ArgReader& reader, const Common& common) {
   const std::string sub = positional_or_empty(reader, 0);
   if (sub == "grant") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
     PermissionGrant grant;
     for (const std::string& kind : reader.values("kind")) {
       auto parsed = parse_action_kind(kind);
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       grant.kinds.push_back(parsed.value());
     }
@@ -872,23 +1101,44 @@ int verb_permissions(const ArgReader& reader) {
     for (const std::string& target : reader.values("target")) {
       auto parsed = ActionTargetId::parse(target);
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       grant.targets.push_back(parsed.value());
     }
     auto authority = AuthorityReference::parse(reader.value("authority").value_or("operator"));
     if (!authority.has_value()) {
-      return report_error(authority.error());
+      return report_input_error(authority.error());
     }
     grant.granted_by = authority.value();
-    grant.max_uses = static_cast<std::uint32_t>(
-        std::stoull(reader.value("uses").value_or("1")));
-    const std::uint64_t generations =
-        std::stoull(reader.value("generations").value_or("8"));
-    const std::uint64_t revisions = std::stoull(reader.value("revisions").value_or("64"));
-    grant.expiry_generation = ControlGeneration(generations);
-    grant.expiry_revision = StateRevision(revisions);
-    auto built = build_request(handle.value().plane, reader, "permission-grant");
+    auto uses = parse_number("--uses", reader.value("uses").value_or("1"),
+                             std::numeric_limits<std::uint32_t>::max());
+    // A lifetime is added to the counters of the store: half their range leaves room.
+    auto generation_count = parse_number(
+        "--generations", reader.value("generations").value_or("8"), kLargestNumber / 2);
+    auto revision_count =
+        parse_number("--revisions", reader.value("revisions").value_or("64"), kLargestNumber / 2);
+    for (const auto* number : {&uses, &generation_count, &revision_count}) {
+      if (!number->has_value()) {
+        return report_input_error(number->error());
+      }
+    }
+    if (uses.value() == 0) {
+      print_error("--uses must be at least 1: a permission without a use permits nothing");
+      return kExitUsage;
+    }
+    grant.max_uses = static_cast<std::uint32_t>(uses.value());
+    const std::uint64_t generations = generation_count.value();
+    const std::uint64_t revisions = revision_count.value();
+    CanonicalWriter encoded;
+    const Status fits = encode_permission(encoded, grant, Limits::defaults());
+    if (!fits.ok()) {
+      return report_input_error(fits.error());
+    }
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -920,21 +1170,25 @@ int verb_permissions(const ArgReader& reader) {
     return report_decision(decision.value(), handle.value().plane.limits());
   }
   if (sub == "revoke" || sub == "retire") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
+    auto number = parse_number("a permission identity", positional_or_empty(reader, 1),
+                               kLargestNumber);
+    if (!number.has_value()) {
+      return report_input_error(number.error());
     }
-    auto id = PermissionId(std::stoull(positional_or_empty(reader, 1)));
+    const PermissionId id(number.value());
     PermissionState state = PermissionState::revoked;
     if (sub == "retire") {
       auto parsed = parse_permission_state(positional_or_empty(reader, 2));
       if (!parsed.has_value()) {
-        return report_error(parsed.error());
+        return report_input_error(parsed.error());
       }
       state = parsed.value();
     }
-    auto built = build_request(handle.value().plane, reader,
-                               "permission-retire/" + unsigned_text(id.value()));
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
+    }
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -945,9 +1199,9 @@ int verb_permissions(const ArgReader& reader) {
     }
     return report_decision(decision.value(), handle.value().plane.limits());
   }
-  auto handle = open_plane(reader, false);
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto snapshot = handle.value().plane.snapshot();
   if (!snapshot.has_value()) {
@@ -977,10 +1231,10 @@ int verb_permissions(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_attempts(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
+int verb_attempts(const Common& common) {
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto snapshot = handle.value().plane.snapshot();
   if (!snapshot.has_value()) {
@@ -1017,10 +1271,10 @@ int verb_attempts(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_evidence(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
+int verb_evidence(const Common& common) {
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto snapshot = handle.value().plane.snapshot();
   if (!snapshot.has_value()) {
@@ -1031,32 +1285,50 @@ int verb_evidence(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_revalidation(const ArgReader& reader) {
-  const std::string sub = positional_or_empty(reader, 0);
-  if (sub == "run" || reader.has("evidence")) {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
-    }
-    auto binding = parse_evidence_list(reader.values("evidence"),
-                                       handle.value().plane.limits());
-    if (!binding.has_value()) {
-      return report_error(binding.error());
-    }
-    auto built = build_request(handle.value().plane, reader, "revalidate");
-    if (!built.has_value()) {
-      return report_error(built.error());
-    }
-    auto decision =
-        handle.value().plane.revalidate(*handle.value().lease, binding.value(), built.value());
-    if (!decision.has_value()) {
-      return report_error(decision.error());
-    }
-    return report_decision(decision.value(), handle.value().plane.limits());
+int verb_revalidate(const ArgReader& reader, const Common& common) {
+  if (!common.asserts_evidence) {
+    print_error("revalidate requires --evidence <spec>: nothing is current by itself");
+    return kExitUsage;
   }
-  auto handle = open_plane(reader, false);
+  auto handle = open_plane(common, Access::revalidate);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
+  }
+  auto snapshot = handle.value().plane.snapshot();
+  if (!snapshot.has_value()) {
+    return report_error(snapshot.error());
+  }
+  auto built = build_request(handle.value(), common);
+  if (!built.has_value()) {
+    return report_error(built.error());
+  }
+  // The same command again is a replay as long as its evidence is the bound one. Once
+  // other evidence was bound, the operator asserts something new.
+  if (!common.explicit_key &&
+      snapshot.value().state().find_operation(common.key) != nullptr &&
+      !(snapshot.value().evidence().digest() == common.evidence.digest())) {
+    auto key = IdempotencyKey::derive(reader.command_text() + "/" +
+                                      unsigned_text(snapshot.value().revision().value()));
+    if (!key.has_value()) {
+      return report_error(key.error());
+    }
+    built.value().key = key.value();
+  }
+  auto decision =
+      handle.value().plane.revalidate(*handle.value().lease, common.evidence, built.value());
+  if (!decision.has_value()) {
+    return report_error(decision.error());
+  }
+  return report_decision(decision.value(), handle.value().plane.limits());
+}
+
+int verb_revalidation(const ArgReader& reader, const Common& common) {
+  if (positional_or_empty(reader, 0) == "run") {
+    return verb_revalidate(reader, common);
+  }
+  auto handle = open_plane(common, Access::inspect);
+  if (!handle.has_value()) {
+    return report_open_error(handle.error());
   }
   const RevalidationReport report = handle.value().plane.revalidation_status();
   print_line("evidence fresh: " + std::string(report.evidence_fresh ? "yes" : "no"));
@@ -1073,6 +1345,9 @@ int verb_revalidation(const ArgReader& reader) {
 Result<PolicyCondition> build_condition(std::string_view condition, std::string_view argument) {
   PolicyCondition built;
   if (condition == "always") {
+    if (!argument.empty()) {
+      return Error(ErrorCode::invalid_argument, "the condition always takes no argument");
+    }
     built.kind = PolicyConditionKind::always;
     return built;
   }
@@ -1132,7 +1407,11 @@ Result<PolicyCondition> build_condition(std::string_view condition, std::string_
   }
   if (condition == "load") {
     built.kind = PolicyConditionKind::requested_load_at_least;
-    built.threshold_kw = std::stoull(std::string(argument));
+    auto threshold = parse_number("the argument of load", argument, kLargestNumber);
+    if (!threshold.has_value()) {
+      return threshold.error();
+    }
+    built.threshold_kw = threshold.value();
     return built;
   }
   return Error(ErrorCode::invalid_argument,
@@ -1140,12 +1419,12 @@ Result<PolicyCondition> build_condition(std::string_view condition, std::string_
                "obligation, evidence, or load");
 }
 
-int verb_policy(const ArgReader& reader) {
+int verb_policy(const ArgReader& reader, const Common& common) {
   const std::string sub = positional_or_empty(reader, 0);
   if (sub == "set") {
-    auto handle = open_plane(reader, true);
-    if (!handle.has_value()) {
-      return report_error(handle.error());
+    if (!reader.has("rule")) {
+      print_error("policy set requires at least one --rule");
+      return kExitUsage;
     }
     std::vector<PolicyRule> rules;
     std::size_t index = 0;
@@ -1166,22 +1445,40 @@ int verb_policy(const ArgReader& reader) {
       PolicyRule rule;
       auto id = RuleId::parse("rule-" + unsigned_text(index));
       if (!id.has_value()) {
-        return report_error(id.error());
+        return report_input_error(id.error());
       }
       rule.id = id.value();
-      rule.order = static_cast<std::uint32_t>(std::stoull(parts[0]));
+      auto order = parse_number("the order of a rule", parts[0],
+                                std::numeric_limits<std::uint32_t>::max());
+      if (!order.has_value()) {
+        return report_input_error(order.error());
+      }
+      rule.order = static_cast<std::uint32_t>(order.value());
       auto effect = parse_policy_effect(parts[1]);
       if (!effect.has_value()) {
-        return report_error(effect.error());
+        return report_input_error(effect.error());
       }
       rule.effect = effect.value();
       auto condition = build_condition(parts[2], parts[3]);
       if (!condition.has_value()) {
-        return report_error(condition.error());
+        return report_input_error(condition.error());
       }
       rule.condition = condition.value();
       rule.explanation = parts[4];
       rules.push_back(std::move(rule));
+    }
+    auto proposed = PowerPolicy::create(PolicyRevision(1), rules, Limits::defaults());
+    if (!proposed.has_value()) {
+      return report_input_error(proposed.error());
+    }
+    CanonicalWriter encoded;
+    const Status fits = proposed.value().encode(encoded, Limits::defaults());
+    if (!fits.ok()) {
+      return report_input_error(fits.error());
+    }
+    auto handle = open_plane(common, Access::administer);
+    if (!handle.has_value()) {
+      return report_open_error(handle.error());
     }
     auto snapshot = handle.value().plane.snapshot();
     if (!snapshot.has_value()) {
@@ -1196,7 +1493,7 @@ int verb_policy(const ArgReader& reader) {
     if (!policy.has_value()) {
       return report_error(policy.error());
     }
-    auto built = build_request(handle.value().plane, reader, "policy-set");
+    auto built = build_request(handle.value(), common);
     if (!built.has_value()) {
       return report_error(built.error());
     }
@@ -1207,9 +1504,9 @@ int verb_policy(const ArgReader& reader) {
     }
     return report_decision(decision.value(), handle.value().plane.limits());
   }
-  auto handle = open_plane(reader, false);
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto snapshot = handle.value().plane.snapshot();
   if (!snapshot.has_value()) {
@@ -1229,13 +1526,7 @@ int verb_policy(const ArgReader& reader) {
   return kExitOk;
 }
 
-Result<ActionIntent> build_intent(const ControlPlane& plane, const ArgReader& reader,
-                                  std::string_view default_key_seed) {
-  static_cast<void>(default_key_seed);
-  auto snapshot = plane.snapshot();
-  if (!snapshot.has_value()) {
-    return snapshot.error();
-  }
+Result<ActionIntent> read_intent(const ArgReader& reader) {
   ActionIntent intent;
   std::string action = reader.value("action").value_or("action");
   auto id = ActionId::parse(action);
@@ -1264,44 +1555,29 @@ Result<ActionIntent> build_intent(const ControlPlane& plane, const ArgReader& re
   }
   const auto load = reader.value("load-kw");
   if (load.has_value()) {
-    intent.requested_load_kw = std::stoull(load.value());
-  }
-  intent.planned.generation = snapshot.value().generation();
-  intent.planned.revision = snapshot.value().revision();
-  intent.planned.policy_revision = snapshot.value().policy_revision();
-  intent.planned.evidence_digest = snapshot.value().evidence().digest();
-  const auto expected_generation = reader.value("expect-generation");
-  if (expected_generation.has_value()) {
-    intent.planned.generation = ControlGeneration(std::stoull(expected_generation.value()));
-  }
-  const auto expected_revision = reader.value("expect-revision");
-  if (expected_revision.has_value()) {
-    intent.planned.revision = StateRevision(std::stoull(expected_revision.value()));
-  }
-  const auto expected_policy = reader.value("expect-policy");
-  if (expected_policy.has_value()) {
-    intent.planned.policy_revision = PolicyRevision(std::stoull(expected_policy.value()));
-  }
-  const auto expected_evidence = reader.value("expect-evidence");
-  if (expected_evidence.has_value()) {
-    auto digest = Digest::from_hex(expected_evidence.value());
-    if (!digest.has_value()) {
-      return digest.error();
+    auto requested = parse_number("--load-kw", load.value(), kLargestNumber);
+    if (!requested.has_value()) {
+      return requested.error();
     }
-    intent.planned.evidence_digest = digest.value();
+    intent.requested_load_kw = requested.value();
   }
   return intent;
 }
 
-int verb_evaluate(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
-  if (!handle.has_value()) {
-    return report_error(handle.error());
-  }
-  auto intent = build_intent(handle.value().plane, reader, "evaluate");
+int verb_evaluate(const ArgReader& reader, const Common& common) {
+  auto intent = read_intent(reader);
   if (!intent.has_value()) {
-    return report_error(intent.error());
+    return report_input_error(intent.error());
   }
+  auto handle = open_plane(common, Access::inspect);
+  if (!handle.has_value()) {
+    return report_open_error(handle.error());
+  }
+  auto built = build_request(handle.value(), common);
+  if (!built.has_value()) {
+    return report_error(built.error());
+  }
+  intent.value().planned = built.value().planned;
   auto decision = handle.value().plane.evaluate_action(intent.value());
   if (!decision.has_value()) {
     return report_error(decision.error());
@@ -1309,15 +1585,20 @@ int verb_evaluate(const ArgReader& reader) {
   return report_decision(decision.value(), handle.value().plane.limits());
 }
 
-int verb_policy_eval(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
-  if (!handle.has_value()) {
-    return report_error(handle.error());
-  }
-  auto intent = build_intent(handle.value().plane, reader, "policy-eval");
+int verb_policy_eval(const ArgReader& reader, const Common& common) {
+  auto intent = read_intent(reader);
   if (!intent.has_value()) {
-    return report_error(intent.error());
+    return report_input_error(intent.error());
   }
+  auto handle = open_plane(common, Access::inspect);
+  if (!handle.has_value()) {
+    return report_open_error(handle.error());
+  }
+  auto built = build_request(handle.value(), common);
+  if (!built.has_value()) {
+    return report_error(built.error());
+  }
+  intent.value().planned = built.value().planned;
   auto evaluation = handle.value().plane.evaluate_policy(intent.value());
   if (!evaluation.has_value()) {
     return report_error(evaluation.error());
@@ -1332,56 +1613,84 @@ int verb_policy_eval(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_attempt(const ArgReader& reader) {
-  auto handle = open_plane(reader, true);
-  if (!handle.has_value()) {
-    return report_error(handle.error());
+// Issues and observes through one adapter and has the outcome checked by another one: a
+// verification counts only when it does not come from the adapter that acknowledged.
+class SeparatelyVerified final : public ActuationAdapter {
+ public:
+  SeparatelyVerified(SimulationAdapter& acting, SimulationAdapter& verifying)
+      : acting_(acting), verifying_(verifying) {}
+
+  [[nodiscard]] AdapterId id() const override { return acting_.id(); }
+  [[nodiscard]] Result<Acknowledgement> issue(const IssuedCommand& command) override {
+    return acting_.issue(command);
   }
-  auto intent = build_intent(handle.value().plane, reader, "attempt");
+  [[nodiscard]] Result<ObservedEffect> observe(const IssuedCommand& command) override {
+    return acting_.observe(command);
+  }
+  [[nodiscard]] Result<VerificationReport> verify(const IssuedCommand& command,
+                                                  const ObservedEffect& effect) override {
+    return verifying_.verify(command, effect);
+  }
+  [[nodiscard]] bool synthetic() const noexcept override { return true; }
+
+ private:
+  SimulationAdapter& acting_;
+  SimulationAdapter& verifying_;
+};
+
+int verb_attempt(const ArgReader& reader, const Common& common) {
+  auto intent = read_intent(reader);
   if (!intent.has_value()) {
-    return report_error(intent.error());
+    return report_input_error(intent.error());
   }
-  auto built = build_request(handle.value().plane, reader,
-                             "attempt/" + intent.value().id.view());
-  if (!built.has_value()) {
-    return report_error(built.error());
-  }
-  auto behaviour = parse_simulation_behaviour(reader.value("adapter").value_or("full_success"));
+  const std::string adapter_text = reader.value("adapter").value_or("full_success");
+  auto behaviour = parse_simulation_behaviour(adapter_text);
   if (!behaviour.has_value()) {
-    return report_error(behaviour.error());
+    return report_input_error(behaviour.error());
   }
+  // Without a script of its own the verifier sees what the scripted equipment did.
   auto verifier_behaviour =
-      parse_simulation_behaviour(reader.value("verifier").value_or("full_success"));
+      parse_simulation_behaviour(reader.value("verifier").value_or(adapter_text));
   if (!verifier_behaviour.has_value()) {
-    return report_error(verifier_behaviour.error());
+    return report_input_error(verifier_behaviour.error());
   }
   auto adapter_id = AdapterId::parse(reader.value("adapter-id").value_or("adapter-a"));
   if (!adapter_id.has_value()) {
-    return report_error(adapter_id.error());
+    return report_input_error(adapter_id.error());
   }
   auto verifier_id = AdapterId::parse(reader.value("verifier-id").value_or("verifier-b"));
   if (!verifier_id.has_value()) {
-    return report_error(verifier_id.error());
+    return report_input_error(verifier_id.error());
   }
   SimulationAdapter adapter(adapter_id.value(), behaviour.value());
   SimulationAdapter verifier(verifier_id.value(), verifier_behaviour.value());
-  // The verifying adapter observes through the same scripted behaviour; the engine
-  // still requires the verifier identity to differ from the acknowledging adapter.
+  SeparatelyVerified separately(adapter, verifier);
+  auto handle = open_plane(common, Access::administer);
+  if (!handle.has_value()) {
+    return report_open_error(handle.error());
+  }
+  auto built = build_request(handle.value(), common);
+  if (!built.has_value()) {
+    return report_error(built.error());
+  }
+  intent.value().planned = built.value().planned;
   ActuationOutcome outcome;
   auto decision = handle.value().plane.actuate(*handle.value().lease, intent.value(),
-                                               built.value(), adapter, outcome);
+                                               built.value(), separately, outcome);
   if (!decision.has_value()) {
     return report_error(decision.error());
   }
   const int code = report_decision(decision.value(), handle.value().plane.limits());
-  static_cast<void>(verifier);
   print_line("actuation: authorized=" +
              std::string(decision_committed(decision.value().outcome) ? "yes" : "no") +
              " command_issued=" + (outcome.command_issued ? "yes" : "no") +
              " acknowledged=" + (outcome.acknowledged ? "yes" : "no") +
              " effect_observed=" + (outcome.effect_observed ? "yes" : "no") +
              " verified=" + (outcome.verified ? "yes" : "no"));
-  print_line("final attempt state: " + std::string(to_string(outcome.final_state)));
+  // A refusal creates no attempt, so there is no state to report.
+  print_line("final attempt state: " +
+             (outcome.attempt.is_zero() ? std::string("none")
+                                        : std::string(to_string(outcome.final_state))));
   if (!outcome.detail.empty()) {
     print_line("detail: " + outcome.detail);
   }
@@ -1390,10 +1699,10 @@ int verb_attempt(const ArgReader& reader) {
   return code;
 }
 
-int verb_history(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
+int verb_history(const Common& common) {
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto snapshot = handle.value().plane.snapshot();
   if (!snapshot.has_value()) {
@@ -1420,10 +1729,10 @@ int verb_history(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_store(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
+int verb_store(const Common& common) {
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   const DurableStore& store = handle.value().plane.store();
   const StoreHead head = store.head();
@@ -1457,14 +1766,15 @@ int verb_store(const ArgReader& reader) {
   return kExitOk;
 }
 
-int verb_verify(const ArgReader& reader) {
-  auto handle = open_plane(reader, false);
+int verb_verify(const ArgReader& reader, const Common& common) {
+  auto handle = open_plane(common, Access::inspect);
   if (!handle.has_value()) {
-    return report_error(handle.error());
+    return report_open_error(handle.error());
   }
   auto integrity = handle.value().plane.verify_store();
   if (!integrity.has_value()) {
-    return report_error(integrity.error());
+    print_error(integrity.error().describe());
+    return kExitStore;
   }
   const StoreIntegrityReport& report = integrity.value();
   print_line("integrity ok: " + std::string(report.ok ? "yes" : "no"));
@@ -1484,7 +1794,8 @@ int verb_verify(const ArgReader& reader) {
   if (reader.has("replay")) {
     auto replay = handle.value().plane.verify_replay();
     if (!replay.has_value()) {
-      return report_error(replay.error());
+      print_error(replay.error().describe());
+      return kExitStore;
     }
     print_line("deterministic replay ok: " + std::string(replay.value().ok ? "yes" : "no"));
     print_line("steps checked: " + unsigned_text(replay.value().steps_checked));
@@ -1502,11 +1813,7 @@ int verb_verify(const ArgReader& reader) {
   return code;
 }
 
-int verb_init(const ArgReader& reader) {
-  auto handle = open_plane(reader, true);
-  if (!handle.has_value()) {
-    return report_error(handle.error());
-  }
+int verb_init(const ArgReader& reader, const Common& common) {
   const auto facility_text = reader.value("facility");
   if (!facility_text.has_value()) {
     print_error("init requires --facility <id>");
@@ -1514,42 +1821,150 @@ int verb_init(const ArgReader& reader) {
   }
   auto facility = FacilityId::parse(facility_text.value());
   if (!facility.has_value()) {
-    return report_error(facility.error());
+    return report_input_error(facility.error());
   }
   OperatingMode mode = OperatingMode::normal;
   const auto mode_text = reader.value("mode");
   if (mode_text.has_value()) {
     auto parsed = parse_mode(mode_text.value());
     if (!parsed.has_value()) {
-      return report_error(parsed.error());
+      return report_input_error(parsed.error());
     }
     mode = parsed.value();
   }
-  auto binding = parse_evidence_list(reader.values("evidence"), handle.value().plane.limits());
-  if (!binding.has_value()) {
-    return report_error(binding.error());
-  }
-  auto key = IdempotencyKey::derive("init/" + facility_text.value() + "/" +
-                                    std::string(to_string(mode)));
-  if (!key.has_value()) {
-    return report_error(key.error());
+  auto handle = open_plane(common, Access::create);
+  if (!handle.has_value()) {
+    return report_open_error(handle.error());
   }
   auto decision = handle.value().plane.bootstrap(*handle.value().lease, facility.value(), mode,
-                                                 binding.value(), key.value());
+                                                 common.evidence, common.key);
   if (!decision.has_value()) {
     return report_error(decision.error());
   }
   return report_decision(decision.value(), handle.value().plane.limits());
 }
 
-}  // namespace
+// What a verb accepts beside the common options. A name that ends in "..." may be given
+// more than once, every other one at most once.
+struct Form {
+  std::string_view verb;
+  std::string_view second;  // the word behind the verb, when the form has one
+  std::size_t operands;     // the names that have to follow
+  bool administers;         // changes the store, so it is refused with --read-only
+  std::vector<std::string_view> options;
+};
 
-int main(int argc, char** argv) {
-  std::vector<std::string> arguments;
-  arguments.reserve(static_cast<std::size_t>(argc));
-  for (int index = 1; index < argc; ++index) {
-    arguments.emplace_back(argv[index]);
+const std::vector<Form>& forms() {
+  static const std::vector<Form> kForms = {
+      {"version", "", 0, false, {}},
+      {"state", "", 0, false, {}},
+      {"mode", "", 0, false, {}},
+      {"mode", "set", 1, true, {"authority", "suspend..."}},
+      {"authority", "", 0, false, {}},
+      {"authority", "acquire", 0, true, {}},
+      {"authority", "release", 0, true, {}},
+      {"interlocks", "", 0, false, {}},
+      {"interlocks", "set", 1, true,
+       {"source", "severity", "state", "kind...", "target...", "explain"}},
+      {"interlocks", "clear", 1, true, {}},
+      {"obligations", "", 0, false, {}},
+      {"obligations", "set", 1, true,
+       {"source", "authority", "kind...", "target...", "description", "no-continuity"}},
+      {"obligations", "remove", 1, true, {}},
+      {"commitments", "", 0, false, {}},
+      {"commitments", "set", 1, true,
+       {"source", "authority", "kw", "target...", "retired", "evidence-generation",
+        "evidence-revision"}},
+      {"commitments", "remove", 1, true, {}},
+      {"permissions", "", 0, false, {}},
+      {"permissions", "grant", 0, true,
+       {"kind...", "target...", "uses", "generations", "revisions", "authority"}},
+      {"permissions", "revoke", 1, true, {}},
+      {"permissions", "retire", 2, true, {}},
+      {"attempts", "", 0, false, {}},
+      {"evidence", "", 0, false, {}},
+      {"revalidation", "", 0, false, {}},
+      {"revalidation", "run", 0, true, {}},
+      {"revalidate", "", 0, true, {}},
+      {"policy", "", 0, false, {}},
+      {"policy", "set", 0, true, {"rule..."}},
+      {"policy-eval", "", 0, false, {"action", "kind", "target", "load-kw"}},
+      {"evaluate", "", 0, false, {"action", "kind", "target", "load-kw"}},
+      {"attempt", "", 0, true,
+       {"action", "kind", "target", "load-kw", "adapter", "verifier", "adapter-id",
+        "verifier-id"}},
+      {"history", "", 0, false, {}},
+      {"store", "", 0, false, {}},
+      {"verify", "", 0, false, {"replay"}},
+      {"init", "", 0, true, {"facility", "mode"}},
+  };
+  return kForms;
+}
+
+// The form these words have, or null after the reason was printed. An option that is
+// unknown, misplaced or repeated is refused: ignoring it would do something else than the
+// operator wrote.
+const Form* find_form(const ArgReader& reader) {
+  static constexpr std::string_view kCommon[] = {
+      "store",         "retain",          "read-only",     "evidence...", "expect-generation",
+      "expect-revision", "expect-policy", "expect-evidence", "key"};
+  const Form* form = nullptr;
+  const std::string second = positional_or_empty(reader, 0);
+  for (const Form& candidate : forms()) {
+    if (candidate.verb == reader.verb() &&
+        (candidate.second.empty() ? form == nullptr : candidate.second == second)) {
+      form = &candidate;
+    }
   }
+  if (form == nullptr) {
+    print_error("unknown verb: " + one_line(reader.verb()));
+    print_usage();
+    return nullptr;
+  }
+  if (!reader.problem().empty()) {
+    print_error(one_line(reader.problem()));
+    return nullptr;
+  }
+  const std::size_t expected = form->operands + (form->second.empty() ? 0U : 1U);
+  if (reader.positional().size() > expected) {
+    print_error("unexpected argument: " + one_line(reader.positional()[expected]));
+    return nullptr;
+  }
+  if (reader.positional().size() < expected) {
+    print_error(reader.verb() + " " + form->second + " needs " + unsigned_text(form->operands) +
+                (form->operands == 1 ? " name" : " names"));
+    return nullptr;
+  }
+  for (const auto& option : reader.options()) {
+    const std::string& name = option.first;
+    bool known = false;
+    bool repeatable = false;
+    const auto look = [&name, &known, &repeatable](std::string_view rule) {
+      known = known || rule == name;
+      if (rule == name + "...") {
+        known = true;
+        repeatable = true;
+      }
+    };
+    for (const std::string_view rule : kCommon) {
+      look(rule);
+    }
+    for (const std::string_view rule : form->options) {
+      look(rule);
+    }
+    if (!known) {
+      print_error(one_line("--" + name) + " is not an option of this verb");
+      return nullptr;
+    }
+    if (option.second.size() > 1 && !repeatable) {
+      print_error("--" + name + " can be given only once");
+      return nullptr;
+    }
+  }
+  return form;
+}
+
+int run(const std::vector<std::string>& arguments) {
   if (arguments.empty()) {
     print_usage();
     return kExitUsage;
@@ -1589,70 +2004,142 @@ int main(int argc, char** argv) {
   for (const std::string& global : globals) {
     rest.push_back(global);
   }
-  ArgReader reader(rest);
-
   if (verb == "help" || verb == "--help" || verb == "-h") {
     print_usage();
     return kExitOk;
   }
+  const ArgReader reader(verb, rest);
+  const Form* form = find_form(reader);
+  if (form == nullptr) {
+    return kExitUsage;
+  }
   if (verb == "version") {
-    return verb_version(reader);
+    return verb_version();
+  }
+  auto parsed = read_common(reader);
+  if (!parsed.has_value()) {
+    return report_input_error(parsed.error());
+  }
+  const Common& common = parsed.value();
+  if (common.read_only && (form->administers || common.asserts_evidence)) {
+    print_error("this verb mutates authoritative state and cannot run with --read-only");
+    return kExitUsage;
   }
   if (verb == "state") {
-    return verb_state(reader);
+    return verb_state(common);
   }
   if (verb == "mode") {
-    return verb_mode(reader);
+    return verb_mode(reader, common);
   }
   if (verb == "authority") {
-    return verb_authority(reader);
+    return verb_authority(reader, common);
   }
   if (verb == "interlocks") {
-    return verb_interlocks(reader);
+    return verb_interlocks(reader, common);
   }
   if (verb == "obligations") {
-    return verb_obligations(reader);
+    return verb_obligations(reader, common);
   }
   if (verb == "commitments") {
-    return verb_commitments(reader);
+    return verb_commitments(reader, common);
   }
   if (verb == "permissions") {
-    return verb_permissions(reader);
+    return verb_permissions(reader, common);
   }
   if (verb == "attempts") {
-    return verb_attempts(reader);
+    return verb_attempts(common);
   }
   if (verb == "evidence") {
-    return verb_evidence(reader);
+    return verb_evidence(common);
   }
-  if (verb == "revalidation" || verb == "revalidate") {
-    return verb_revalidation(reader);
+  if (verb == "revalidation") {
+    return verb_revalidation(reader, common);
+  }
+  if (verb == "revalidate") {
+    return verb_revalidate(reader, common);
   }
   if (verb == "policy") {
-    return verb_policy(reader);
+    return verb_policy(reader, common);
   }
   if (verb == "policy-eval") {
-    return verb_policy_eval(reader);
+    return verb_policy_eval(reader, common);
   }
   if (verb == "evaluate") {
-    return verb_evaluate(reader);
+    return verb_evaluate(reader, common);
   }
   if (verb == "attempt") {
-    return verb_attempt(reader);
+    return verb_attempt(reader, common);
   }
   if (verb == "history") {
-    return verb_history(reader);
+    return verb_history(common);
   }
   if (verb == "store") {
-    return verb_store(reader);
+    return verb_store(common);
   }
   if (verb == "verify") {
-    return verb_verify(reader);
+    return verb_verify(reader, common);
   }
   if (verb == "init") {
-    return verb_init(reader);
+    return verb_init(reader, common);
   }
-  print_error("unknown verb: " + verb);
-  print_usage();
   return kExitUsage;
+}
+
+// The words behind the program name as UTF-8. On Windows the narrow vector holds only
+// what the code page can say, so they are read from the wide command line.
+bool read_words(int argc, char** argv, std::vector<std::string>& words) {
+#if defined(_WIN32)
+  static_cast<void>(argc);
+  static_cast<void>(argv);
+  int count = 0;
+  wchar_t** wide = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+  if (wide == nullptr) {
+    return false;
+  }
+  bool valid = true;
+  for (int index = 1; index < count && valid; ++index) {
+    const int size = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1,
+                                           nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+      valid = false;
+      break;
+    }
+    std::string word(static_cast<std::size_t>(size), '\0');
+    static_cast<void>(::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[index], -1,
+                                            word.data(), size, nullptr, nullptr));
+    word.pop_back();  // the terminator
+    words.push_back(std::move(word));
+  }
+  static_cast<void>(::LocalFree(wide));
+  return valid;
+#else
+  for (int index = 1; index < argc; ++index) {
+    words.emplace_back(argv[index]);
+  }
+  return true;
+#endif
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  int code = kExitStore;
+  try {
+    std::vector<std::string> arguments;
+    if (read_words(argc, argv, arguments)) {
+      code = run(arguments);
+    } else {
+      print_error("the command line is not valid Unicode");
+      code = kExitUsage;
+    }
+  } catch (const std::exception& failure) {
+    print_error(std::string("unexpected failure: ") + failure.what());
+    code = kExitStore;
+  }
+  std::cout.flush();
+  if (!std::cout && code == kExitOk) {
+    print_error("the result could not be written to the standard output");
+    return kExitStore;
+  }
+  return code;
 }

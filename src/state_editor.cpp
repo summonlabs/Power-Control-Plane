@@ -1,6 +1,7 @@
 #include "detail/state_editor.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "detail/codec_util.hpp"
@@ -71,11 +72,20 @@ Status StateEditor::upsert_attempt(AttemptRecord value, const Limits& limits) {
     return Status::failure(ErrorCode::limit_exceeded,
                            "the configured bound on retained attempts is zero");
   }
-  return bounded_upsert(attempts(), std::move(value), limits.max_attempts + 1,
+  const std::size_t transient_bound =
+      limits.max_attempts == std::numeric_limits<std::size_t>::max() ? limits.max_attempts
+                                                                     : limits.max_attempts + 1;
+  return bounded_upsert(attempts(), std::move(value), transient_bound,
                         [](const AttemptRecord& item) { return item.id; }, "attempt");
 }
 
 Status StateEditor::upsert_mode_history(ModeHistoryEntry value, const Limits& limits) {
+  // The newest entry is what tells when the facility entered its current mode, so a
+  // bound that cannot hold it refuses the transition.
+  if (limits.max_mode_history == 0) {
+    return Status::failure(ErrorCode::limit_exceeded,
+                           "the configured bound on the operating mode history is zero");
+  }
   if (mode_history().size() >= limits.max_mode_history) {
     mode_history().erase(mode_history().begin());
   }

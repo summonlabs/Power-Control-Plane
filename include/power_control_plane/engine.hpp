@@ -34,12 +34,14 @@
 // reject it. Interlocks precede policy because a policy rule can never outrank a
 // safety interlock.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "power_control_plane/adapter.hpp"
@@ -272,7 +274,8 @@ class ControlPlane {
   // Drives one physical action from authorization to verified effect through the
   // supplied adapter. Every intermediate fact is published separately. The
   // returned decision is the authorization; actuation_outcome records how far the
-  // command actually got. A refusal never reaches the adapter.
+  // command actually got, as the attempt record tells it. A refusal never reaches the
+  // adapter, and neither does a command that could not be recorded as issued.
   [[nodiscard]] Result<AuthorizationDecision> actuate(const WriterLease& lease,
                                                       const ActionIntent& intent,
                                                       const MutationRequest& request,
@@ -295,30 +298,61 @@ class ControlPlane {
     // same revision and the loser would have to be refused inside the store instead
     // of by the documented precedence chain.
     mutable std::mutex commit_mutex;
+    // The thread that runs the current mutation. A verb the same thread calls from
+    // inside the publication (a commit observer) is refused instead of waiting for
+    // itself.
+    std::atomic<std::thread::id> mutating_thread{};
+    // Set by close(). A closed control plane takes no writer authority and reports
+    // no evidence as fresh.
+    std::atomic<bool> closed{false};
   };
 
   [[nodiscard]] EvidenceFreshness read_freshness() const;
   void set_freshness(const EvidenceFreshness& freshness);
 
+  // The published state, or null when there is none or the plane is not open.
+  [[nodiscard]] std::shared_ptr<const FacilityState> authoritative_state() const;
   [[nodiscard]] Result<FacilitySnapshot> current_snapshot() const;
   [[nodiscard]] Status ensure_writer(const WriterLease& lease) const;
 
-  // The single commit path shared by every mutation verb. Handles replay of an
-  // already committed operation, planned-against validation, optional evidence
-  // freshness, and the refuse-without-effect invariant.
+  // Runs one mutation while holding Runtime::commit_mutex.
+  template <class Body>
+  [[nodiscard]] Result<AuthorizationDecision> serialized(const Body& body);
+
+  // Steps 1 to 3 of the precedence chain: structure, idempotent replay, and
+  // controller authority. Returns true when they settled the request, in which case
+  // the decision is final. `state` is null when nothing was ever published.
+  [[nodiscard]] bool settle_request(const WriterLease& lease, const PlannedAgainst& planned,
+                                    const IdempotencyKey& key, const TransitionRecord& record,
+                                    const Status& structure, const FacilityState* state,
+                                    AttemptId resulting_attempt,
+                                    const ExplanationSubject& subject,
+                                    AuthorizationDecision& decision) const;
+
+  // The single commit path shared by every mutation verb. Handles structural
+  // validation, replay of an already committed operation, planned-against validation,
+  // optional evidence freshness, and the refuse-without-effect invariant. `structure`
+  // is the result of encoding the request into the record.
   [[nodiscard]] Result<AuthorizationDecision> commit_record(const WriterLease& lease,
                                                             const PlannedAgainst& planned,
                                                             const IdempotencyKey& key,
                                                             bool check_planned,
                                                             bool require_fresh_evidence,
                                                             TransitionRecord record,
-                                                            AttemptId resulting_attempt);
+                                                            AttemptId resulting_attempt,
+                                                            const Status& structure);
 
   // The body of commit_record. Callers must already hold Runtime::commit_mutex.
   [[nodiscard]] Result<AuthorizationDecision> commit_record_locked(
       const WriterLease& lease, const PlannedAgainst& planned, const IdempotencyKey& key,
       bool check_planned, bool require_fresh_evidence, TransitionRecord record,
-      AttemptId resulting_attempt);
+      AttemptId resulting_attempt, const Status& structure);
+
+  // Publishes an evidence binding and settles the freshness it leaves behind.
+  [[nodiscard]] Result<AuthorizationDecision> publish_evidence(const WriterLease& lease,
+                                                               const EvidenceBinding& evidence,
+                                                               const MutationRequest& request,
+                                                               bool revalidated);
 
   DurableStore store_;
   std::unique_ptr<Runtime> runtime_;

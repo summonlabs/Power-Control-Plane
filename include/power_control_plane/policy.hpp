@@ -13,6 +13,9 @@
 //   * else                              -> no_match, which the engine treats as
 //                                          deny (fail closed)
 //
+// The engine holds every matching requirement against the request. One that is not
+// met refuses it; when all are met the request passes.
+//
 // A policy cannot grant an action that an interlock blocks. The engine evaluates
 // interlocks first and no policy effect can clear, weaken, or outrank an
 // interlock.

@@ -1,10 +1,13 @@
 #include "detail/paths.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -136,7 +139,12 @@ Result<std::string> normalize_root_path(std::string_view input, const Limits& li
     }
   }
 
-  std::filesystem::path path = from_utf8(input);
+  std::filesystem::path path;
+  try {
+    path = from_utf8(input);
+  } catch (const std::exception&) {
+    return Error(ErrorCode::path_rejected, "store root path is not valid UTF-8");
+  }
   std::error_code error;
   if (!path.is_absolute()) {
     path = std::filesystem::absolute(path, error);
@@ -176,7 +184,8 @@ std::string join_path(std::string_view parent, std::string_view child) {
 
 bool path_exists(const std::string& path) {
   std::error_code error;
-  return std::filesystem::exists(from_utf8(path), error);
+  return std::filesystem::symlink_status(from_utf8(path), error).type() !=
+         std::filesystem::file_type::not_found;
 }
 
 bool is_directory(const std::string& path) {
@@ -242,15 +251,15 @@ Status ensure_directory(const std::string& path) {
 
 Status remove_file_if_present(const std::string& path) {
   std::error_code error;
-  const std::filesystem::path native = from_utf8(path);
-  if (!std::filesystem::exists(native, error)) {
-    return Status::success();
-  }
-  if (!std::filesystem::remove(native, error) || error) {
+  // Nothing to remove is no error; an entry that cannot be removed is one.
+  std::filesystem::remove(from_utf8(path), error);
+  if (error) {
     return Status::failure(ErrorCode::io_failure, "a store residue file could not be removed");
   }
   return Status::success();
 }
+
+void pause_briefly() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
 
 Result<std::vector<std::string>> list_directory(const std::string& path,
                                                 const Limits& limits) {
@@ -261,7 +270,8 @@ Result<std::vector<std::string>> list_directory(const std::string& path,
     return Error(ErrorCode::io_failure, "a store directory could not be listed");
   }
   const std::size_t bound = limits.max_retained_generations * 8 + 64;
-  for (const std::filesystem::directory_entry& entry : iterator) {
+  for (; !error && iterator != std::filesystem::directory_iterator(); iterator.increment(error)) {
+    const std::filesystem::directory_entry& entry = *iterator;
     if (names.size() >= bound) {
       return Error(ErrorCode::limit_exceeded,
                    "a store directory holds more entries than the configured bound");
@@ -271,6 +281,9 @@ Result<std::vector<std::string>> list_directory(const std::string& path,
       continue;
     }
     names.push_back(name);
+  }
+  if (error) {
+    return Error(ErrorCode::io_failure, "a store directory could not be listed");
   }
   std::sort(names.begin(), names.end());
   return names;

@@ -27,6 +27,8 @@ refuses to read a name that does not match the documented pattern.
   before any field is trusted.
 * A fixed-size record carries a trailing 32-byte SHA-256 seal over the preceding
   body. A variable-size record carries the same seal over everything before it.
+  Every seal is domain-separated: it is `SHA-256(tag || 0x00 || sealed bytes)` with
+  the tag `pcp/authority-record/v1`, `pcp/head-record/v1`, or `pcp/state-record/v1`.
 * A file whose size does not match its declared size, whose magic or version is
   unknown, whose seal does not verify, or whose declared lengths disagree with the
   bytes present is refused with `ErrorCode::corrupt_store` or
@@ -111,8 +113,9 @@ The payload is a deterministic encoding of the whole authoritative state:
 9. committed-operation index, sorted by idempotency key
 10. operating mode history, in publication order
 11. transition log, in publication order, each entry carrying its resulting
-   generation and revision, the idempotency key it was committed under, the digest of
-   the state it started from, the logical tick, and the canonical transition payload
+   generation and revision, its kind, the idempotency key it was committed under, the
+   digest of the state it started from, the logical tick, and the canonical transition
+   payload
 12. identity allocators, pruning counters
 
 Because every collection has a canonical order and no timestamp, memory address,

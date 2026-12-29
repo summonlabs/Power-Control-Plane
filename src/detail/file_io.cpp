@@ -24,11 +24,54 @@ std::filesystem::path native_path(const std::string& path) {
 
 }  // namespace
 
+#if defined(_WIN32)
+namespace {
+
+// Another program that looks at a file, for example a scanner, makes the host refuse an open
+// or a rename for a moment. That is no failure of the store: the call is repeated for a while.
+constexpr int kTransientAttempts = 60;
+
+bool wait_out(DWORD error, const std::filesystem::path& path, int attempt) {
+  if (attempt + 1 >= kTransientAttempts) {
+    return false;
+  }
+  if (error == ERROR_ACCESS_DENIED) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0) {
+      return false;
+    }
+  } else if (error != ERROR_SHARING_VIOLATION) {
+    return false;
+  }
+  Sleep(1);
+  return true;
+}
+
+HANDLE open_patiently(const std::filesystem::path& path, DWORD access, DWORD share,
+                      DWORD disposition) {
+  for (int attempt = 0;; ++attempt) {
+    const HANDLE handle =
+        CreateFileW(path.c_str(), access, share, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      return handle;
+    }
+    const DWORD error = GetLastError();
+    if (!wait_out(error, path, attempt)) {
+      SetLastError(error);
+      return INVALID_HANDLE_VALUE;
+    }
+  }
+}
+
+}  // namespace
+#endif
+
 Result<Bytes> read_file_bounded(const std::string& path, std::size_t max_bytes) {
 #if defined(_WIN32)
-  const HANDLE handle = CreateFileW(native_path(path).c_str(), GENERIC_READ,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  const HANDLE handle =
+      open_patiently(native_path(path), GENERIC_READ,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING);
   if (handle == INVALID_HANDLE_VALUE) {
     return Error(ErrorCode::io_failure, "a store file could not be opened for reading");
   }
@@ -116,8 +159,7 @@ namespace {
 Status write_durable_impl(const std::string& path, const std::uint8_t* data,
                           std::size_t size, bool exclusive) {
   const DWORD disposition = exclusive ? CREATE_NEW : CREATE_ALWAYS;
-  const HANDLE handle = CreateFileW(native_path(path).c_str(), GENERIC_WRITE, 0, nullptr,
-                                    disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
+  const HANDLE handle = open_patiently(native_path(path), GENERIC_WRITE, 0, disposition);
   if (handle == INVALID_HANDLE_VALUE) {
     const DWORD error = GetLastError();
     if (exclusive && error == ERROR_FILE_EXISTS) {
@@ -190,12 +232,18 @@ Status write_new_file_durable(const std::string& path, const std::uint8_t* data,
 
 Status replace_file_atomic(const std::string& source, const std::string& destination) {
 #if defined(_WIN32)
-  if (!MoveFileExW(native_path(source).c_str(), native_path(destination).c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return Status::failure(ErrorCode::io_failure,
-                           "an atomic store publication rename failed");
+  const std::filesystem::path from = native_path(source);
+  const std::filesystem::path to = native_path(destination);
+  for (int attempt = 0;; ++attempt) {
+    if (MoveFileExW(from.c_str(), to.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      return Status::success();
+    }
+    if (!wait_out(GetLastError(), to, attempt)) {
+      return Status::failure(ErrorCode::io_failure,
+                             "an atomic store publication rename failed");
+    }
   }
-  return Status::success();
 #else
   if (::rename(source.c_str(), destination.c_str()) != 0) {
     return Status::failure(ErrorCode::io_failure,

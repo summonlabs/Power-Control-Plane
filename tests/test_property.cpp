@@ -251,8 +251,10 @@ PCP_TEST(seeded_sequences_are_reproducible) {
     // The store incarnation is generated per store and is intentional state, so two
     // independently created stores never share a canonical digest. Everything that
     // the seeded sequence itself decides must match exactly.
-    const auto& a = first.value().snapshot().value();
-    const auto& b = second.value().snapshot().value();
+    const auto snapshot_a = first.value().snapshot();
+    const auto snapshot_b = second.value().snapshot();
+    const auto& a = snapshot_a.value();
+    const auto& b = snapshot_b.value();
     PCP_CHECK_EQ(a.mode(), b.mode());
     PCP_CHECK_EQ(a.interlocks().size(), b.interlocks().size());
     PCP_CHECK_EQ(a.obligations().size(), b.obligations().size());

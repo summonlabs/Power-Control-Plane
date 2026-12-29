@@ -1,6 +1,8 @@
 #include "power_control_plane/transition.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -16,6 +18,10 @@
 // after the whole transition has been validated and applied, so a refusal leaves
 // the caller's state byte-identical. Every handler validates before it mutates so
 // the copy is never half-written in a way that could be observed.
+//
+// Deterministic replay of what is already published goes through
+// detail::replay_transition, which shares the handlers but not the refusals added
+// since the first release.
 //
 // The authoritative counters (tick, revision, and generation) are stamped by the
 // applier, not by the payload. A payload therefore cannot lie about which
@@ -33,10 +39,24 @@ using detail::write_list;
 using detail::write_text;
 
 constexpr std::uint8_t kModeMax = 6;
-constexpr std::uint8_t kTransitionKindMax = 21;
 constexpr std::uint8_t kAttemptEventKindMax = 10;
 constexpr std::uint8_t kAttemptStateMax = 10;
 constexpr std::uint8_t kPermissionStateMax = 4;
+
+// The target identity of facility-wide permissions, which mode transitions use.
+constexpr std::string_view kFacilityTargetId = "facility";
+
+// Bounds are sums and products of configured limits, which may be as large as the
+// type allows: they saturate instead of wrapping.
+constexpr std::size_t kUnbounded = std::numeric_limits<std::size_t>::max();
+
+constexpr std::size_t saturating_add(std::size_t a, std::size_t b) noexcept {
+  return b > kUnbounded - a ? kUnbounded : a + b;
+}
+
+constexpr std::size_t saturating_multiply(std::size_t a, std::size_t b) noexcept {
+  return a != 0 && b > kUnbounded / a ? kUnbounded : a * b;
+}
 
 bool mode_preserves_continuity(OperatingMode mode) noexcept {
   return mode != OperatingMode::emergency && mode != OperatingMode::isolated;
@@ -158,7 +178,25 @@ Status normalize_targets(std::vector<ActionTargetId>& targets, std::size_t bound
 }  // namespace
 
 std::size_t transition_payload_bound(const Limits& limits) noexcept {
-  return limits.max_text_field_bytes * 16;
+  // Identifiers take up to 68 bytes with their length, an evidence reference 141.
+  constexpr std::size_t kIdentifier = 68;
+  constexpr std::size_t kEvidenceReference = 141;
+  const std::size_t text = limits.max_text_field_bytes;
+  const std::size_t evidence =
+      saturating_multiply(limits.max_evidence_bindings, kEvidenceReference);
+  const std::size_t rules =
+      saturating_multiply(limits.max_policy_rules, saturating_add(text, 226));
+  const std::size_t suspensions =
+      saturating_multiply(limits.max_obligations, saturating_add(text, 156));
+  const std::size_t scope = saturating_multiply(limits.max_scope_targets, kIdentifier);
+  const std::size_t grant = saturating_add(
+      saturating_multiply(limits.max_permission_scope_targets, kIdentifier), evidence);
+  // The part no list grows: identities, counters, digests, and a few text fields.
+  const std::size_t fixed =
+      saturating_add(saturating_add(1024, limits.max_permission_scope_kinds),
+                     saturating_multiply(text, 4));
+  const std::size_t largest = std::max({rules, suspensions, scope, grant});
+  return std::max(saturating_multiply(text, 16), saturating_add(fixed, largest));
 }
 
 bool transition_changes_control_generation(TransitionKind kind) noexcept {
@@ -230,6 +268,9 @@ Status encode_mode_transition_payload(CanonicalWriter& writer,
       [&limits](CanonicalWriter& out, const ObligationSuspension& suspension) {
         return encode_obligation_suspension(out, suspension, limits);
       }));
+  if (!value.permission.is_zero()) {
+    writer.u64(value.permission.value());
+  }
   return Status::success();
 }
 
@@ -262,6 +303,17 @@ Result<ModeTransitionPayload> decode_mode_transition_payload(CanonicalReader& re
   out.to = to.value();
   out.authority = authority.value();
   out.suspensions = std::move(suspensions).value();
+  if (!reader.at_end()) {
+    auto permission = reader.u64();
+    if (!permission.has_value()) {
+      return permission.error();
+    }
+    if (permission.value() == 0) {
+      return Error(ErrorCode::corrupt_store,
+                   "mode transition payload spends a permission without naming one");
+    }
+    out.permission = PermissionId(permission.value());
+  }
   return out;
 }
 
@@ -408,6 +460,41 @@ namespace {
 // Per-kind application. Each handler validates completely, then mutates.
 // ---------------------------------------------------------------------------
 
+// Spends one use of a permission in the publication that needs it.
+Status spend_permission(detail::StateEditor& editor, PermissionId id,
+                        StateRevision next_revision) {
+  PermissionGrant* grant = editor.mutable_permission(id);
+  if (grant == nullptr) {
+    return Status::failure(ErrorCode::not_found,
+                           "the consumed permission does not exist in the state");
+  }
+  if (grant->state != PermissionState::active) {
+    return Status::failure(ErrorCode::conflict, "the consumed permission is not active");
+  }
+  if (grant->uses >= grant->max_uses) {
+    return Status::failure(ErrorCode::conflict,
+                           "the consumed permission has no uses left");
+  }
+  grant->uses += 1;
+  grant->updated_revision = next_revision;
+  if (grant->uses >= grant->max_uses) {
+    grant->state = PermissionState::exhausted;
+  }
+  return Status::success();
+}
+
+// True when the grant authorizes a facility-wide action of this kind right now.
+bool permits_mode_transition(const FacilityState& state, const PermissionGrant& grant,
+                             const ModeTransitionRule& rule) {
+  const auto target = ActionTargetId::parse(kFacilityTargetId);
+  return target.has_value() &&
+         !permission_rejection(grant, static_cast<ActionKind>(rule.required_kind),
+                               target.value(), state.generation(), state.revision())
+              .has_value() &&
+         grant.evidence.matches(state.evidence()) &&
+         grant.policy_revision == state.policy_revision();
+}
+
 Status apply_facility_bootstrap(detail::StateEditor& editor, CanonicalReader& reader,
                                 const Limits& limits,
                                 const BootstrapPayload& payload) {
@@ -468,6 +555,15 @@ Status apply_mode_transition(detail::StateEditor& editor, CanonicalReader& reade
                            "mode transition table entry requires a permission but names "
                            "no permission kind");
   }
+  if (!payload.permission.is_zero()) {
+    const PermissionGrant* grant = editor.state().find_permission(payload.permission);
+    if (!rule->requires_permission || grant == nullptr ||
+        !permits_mode_transition(editor.state(), *grant, *rule)) {
+      return Status::failure(ErrorCode::unauthorized,
+                             "the mode transition spends a permission that does not "
+                             "authorize it");
+    }
+  }
 
   // Validation pass. Nothing is mutated until every suspension has been checked.
   std::vector<const ObligationSuspension*> accepted;
@@ -525,8 +621,11 @@ Status apply_mode_transition(detail::StateEditor& editor, CanonicalReader& reade
     }
   }
 
-  // Apply: mode, history, and suspensions. No obligation is ever removed here and
-  // no obligation outside the suspension list changes state.
+  // Apply: permission, mode, history, and suspensions. No obligation is ever removed
+  // here and no obligation outside the suspension list changes state.
+  if (!payload.permission.is_zero()) {
+    PCP_TRY_STATUS(spend_permission(editor, payload.permission, next_revision));
+  }
   editor.mode() = payload.to;
   ModeHistoryEntry entry;
   entry.generation = ControlGeneration(next_generation);
@@ -756,6 +855,18 @@ Status apply_permission_granted(detail::StateEditor& editor, CanonicalReader& re
         });
     if (spent != editor.permissions().end()) {
       editor.permissions().erase(spent);
+    } else {
+      // Policy revisions only advance, so a grant issued under an earlier one is
+      // spent as well.
+      const PolicyRevision current = editor.policy_revision();
+      const auto outdated = std::find_if(
+          editor.permissions().begin(), editor.permissions().end(),
+          [current](const PermissionGrant& existing) {
+            return existing.policy_revision < current;
+          });
+      if (outdated != editor.permissions().end()) {
+        editor.permissions().erase(outdated);
+      }
     }
   }
   PCP_TRY_STATUS(editor.upsert_permission(std::move(grant), limits));
@@ -830,27 +941,12 @@ Status apply_attempt_authorized(detail::StateEditor& editor, CanonicalReader& re
   event.detail = "authorized";
   attempt.events.clear();
   attempt.events.push_back(std::move(event));
+  PCP_TRY_STATUS(check_count(attempt.events.size(), limits.max_attempt_events,
+                             "attempt event"));
 
   // The permission is spent in the same publication that creates the attempt.
   if (!consumed.is_zero()) {
-    PermissionGrant* grant = editor.mutable_permission(consumed);
-    if (grant == nullptr) {
-      return Status::failure(ErrorCode::not_found,
-                             "the consumed permission does not exist in the state");
-    }
-    if (grant->state != PermissionState::active) {
-      return Status::failure(ErrorCode::conflict,
-                             "the consumed permission is not active");
-    }
-    if (grant->uses >= grant->max_uses) {
-      return Status::failure(ErrorCode::conflict,
-                             "the consumed permission has no uses left");
-    }
-    grant->uses += 1;
-    grant->updated_revision = next_revision;
-    if (grant->uses >= grant->max_uses) {
-      grant->state = PermissionState::exhausted;
-    }
+    PCP_TRY_STATUS(spend_permission(editor, consumed, next_revision));
   }
 
   PCP_TRY_STATUS(editor.upsert_attempt(std::move(attempt), limits));
@@ -959,8 +1055,165 @@ Status apply_attempt_transition(detail::StateEditor& editor, CanonicalReader& re
   return Status::success();
 }
 
+// The log as a whole stays within the size it could reach when every payload was held
+// to 16 text fields, so that a few very large payloads cannot push the state past
+// max_payload_bytes for good. The newest entry always stays: replay needs it.
+void bound_log_bytes(std::vector<TransitionLogEntry>& log, const Limits& limits) {
+  const std::size_t bound =
+      saturating_multiply(saturating_multiply(limits.max_text_field_bytes, 16),
+                          limits.max_transition_log_entries);
+  std::size_t total = 0;
+  auto first = log.end();
+  while (first != log.begin()) {
+    const std::size_t bytes = std::prev(first)->payload.size();
+    if (first != log.end() && (total > bound || bytes > bound - total)) {
+      break;
+    }
+    total = saturating_add(total, bytes);
+    --first;
+  }
+  log.erase(log.begin(), first);
+}
+
+// The event a transition of this kind records. False for the kinds that are not about
+// the progress of an attempt.
+bool attempt_event_of(TransitionKind kind, AttemptEventKind& event) noexcept {
+  switch (kind) {
+    case TransitionKind::attempt_issued:
+      event = AttemptEventKind::issued;
+      return true;
+    case TransitionKind::attempt_acknowledged:
+      event = AttemptEventKind::acknowledged;
+      return true;
+    case TransitionKind::attempt_effect_observed:
+      event = AttemptEventKind::effect_observed;
+      return true;
+    case TransitionKind::attempt_effect_failed:
+      event = AttemptEventKind::effect_failed;
+      return true;
+    case TransitionKind::attempt_verified:
+      event = AttemptEventKind::verification_passed;
+      return true;
+    case TransitionKind::attempt_verification_failed:
+      event = AttemptEventKind::verification_failed;
+      return true;
+    case TransitionKind::attempt_cancelled:
+      event = AttemptEventKind::cancelled;
+      return true;
+    case TransitionKind::attempt_superseded:
+      event = AttemptEventKind::superseded;
+      return true;
+    default:
+      return false;
+  }
+}
+
+// An empty scope means everything.
+template <class T>
+bool scope_covers(const std::vector<T>& scope, const std::vector<T>& required) {
+  if (scope.empty()) {
+    return true;
+  }
+  return !required.empty() &&
+         std::all_of(required.begin(), required.end(), [&scope](const T& item) {
+           return std::find(scope.begin(), scope.end(), item) != scope.end();
+         });
+}
+
+// What apply_transition refuses beyond the handlers, judged on the state before and
+// after. These rules came after the first release, so replay_transition, which
+// reproduces what is already published, does not ask them.
+Status admit_transition(const FacilityState& before, const FacilityState& after,
+                        const TransitionRecord& record) {
+  if (!record.key.is_zero() && before.find_operation(record.key) != nullptr) {
+    return Status::failure(ErrorCode::duplicate_identity,
+                           "an operation with this idempotency key is already committed");
+  }
+  CanonicalReader reader(record.payload);
+  if (record.kind == TransitionKind::obligation_recorded) {
+    auto text = decode_identity_payload(reader, ObligationId::kMaxLength);
+    if (!text.has_value()) {
+      return text.error();
+    }
+    auto id = ObligationId::parse(text.value());
+    if (!id.has_value()) {
+      return id.error();
+    }
+    const ProtectedObligation* replaced = before.find_obligation(id.value());
+    const ProtectedObligation* recorded = after.find_obligation(id.value());
+    if (replaced != nullptr && recorded != nullptr && replaced->continuity_required &&
+        replaced->state == ObligationState::active &&
+        recorded->state == ObligationState::active &&
+        (!recorded->continuity_required ||
+         !scope_covers(recorded->scope_kinds, replaced->scope_kinds) ||
+         !scope_covers(recorded->scope_targets, replaced->scope_targets))) {
+      return Status::failure(ErrorCode::blocked_by_obligation,
+                             "an active continuity-required obligation cannot be recorded "
+                             "again without its continuity or part of its scope; it must "
+                             "be suspended by an external authority first");
+    }
+    return Status::success();
+  }
+  if (record.kind == TransitionKind::permission_granted) {
+    const PermissionGrant& grant = after.permissions().back();
+    if (grant.state != PermissionState::active || grant.uses != 0) {
+      return Status::failure(ErrorCode::invalid_argument,
+                             "a permission must be granted active and unused");
+    }
+    return Status::success();
+  }
+  if (record.kind == TransitionKind::attempt_authorized) {
+    const AttemptRecord& attempt = after.attempts().back();
+    if (attempt.acknowledgement.has_value() || attempt.effect.has_value() ||
+        attempt.verification.has_value()) {
+      return Status::failure(ErrorCode::invalid_argument,
+                             "an attempt cannot be authorized with evidence of an "
+                             "execution that has not started");
+    }
+    if (!(attempt.key == record.key)) {
+      return Status::failure(ErrorCode::conflict,
+                             "an attempt must be committed under its own idempotency key");
+    }
+    return Status::success();
+  }
+  AttemptEventKind expected = AttemptEventKind::authorized;
+  if (!attempt_event_of(record.kind, expected)) {
+    return Status::success();
+  }
+  auto id = reader.u64();
+  if (!id.has_value()) {
+    return id.error();
+  }
+  const AttemptRecord* attempt = after.find_attempt(AttemptId(id.value()));
+  if (attempt == nullptr || attempt->events.empty() ||
+      attempt->events.back().kind != expected) {
+    return Status::failure(ErrorCode::invalid_argument,
+                           "the attempt payload records a different event than the "
+                           "transition kind names");
+  }
+  if (expected == AttemptEventKind::acknowledged) {
+    for (const AttemptEvent& event : attempt->events) {
+      if (event.kind == AttemptEventKind::issued &&
+          !(event.payload_digest == attempt->acknowledgement->command_digest)) {
+        return Status::failure(ErrorCode::conflict,
+                               "the acknowledgement refers to a different command than the "
+                               "one that was issued");
+      }
+    }
+  }
+  if (attempt->verification.has_value() &&
+      attempt->verification->matches_intent !=
+          (expected == AttemptEventKind::verification_passed)) {
+    return Status::failure(ErrorCode::invalid_argument,
+                           "the verification report contradicts the recorded event");
+  }
+  return Status::success();
+}
+
+// "published" is the publication the transition produced when it is replayed, and null
+// for a new transition.
 Status apply_in_place(FacilityState& state, const TransitionRecord& record,
-                      const Limits& limits) {
+                      const Limits& limits, const FacilityState* published) {
   PCP_TRY_STATUS(check_count(record.payload.size(), transition_payload_bound(limits),
                              "transition payload"));
   detail::StateEditor editor(state);
@@ -987,7 +1240,8 @@ Status apply_in_place(FacilityState& state, const TransitionRecord& record,
       record.kind == TransitionKind::facility_bootstrap ? Digest::zero()
                                                         : state.canonical_digest();
 
-  Status applied = Status::success();
+  Status applied = Status::failure(ErrorCode::invalid_argument,
+                                   "the transition kind is not part of the vocabulary");
   switch (record.kind) {
     case TransitionKind::facility_bootstrap: {
       auto payload = decode_bootstrap_payload(reader, limits);
@@ -1072,6 +1326,9 @@ Status apply_in_place(FacilityState& state, const TransitionRecord& record,
   entry.tick = LogicalTick(next_tick.value());
   entry.payload = record.payload;
   PCP_TRY_STATUS(editor.append_transition_log(std::move(entry), limits));
+  if (published == nullptr) {
+    bound_log_bytes(editor.transition_log(), limits);
+  }
 
   // Every published transition that was committed under an idempotency key is
   // recorded in the committed-operation index, so a retry of any verb - not only an
@@ -1100,12 +1357,46 @@ Status apply_in_place(FacilityState& state, const TransitionRecord& record,
 
 }  // namespace
 
+PermissionId mode_transition_permission(const FacilityState& state, OperatingMode target) {
+  const ModeTransitionRule* rule = find_mode_transition(state.mode(), target);
+  if (rule == nullptr || !rule->requires_permission) {
+    return PermissionId{};
+  }
+  for (const PermissionGrant& grant : state.permissions()) {
+    if (permits_mode_transition(state, grant, *rule)) {
+      return grant.id;
+    }
+  }
+  return PermissionId{};
+}
+
 Status apply_transition(FacilityState& state, const TransitionRecord& record,
                         const Limits& limits) {
   FacilityState candidate = state;
-  PCP_TRY_STATUS(apply_in_place(candidate, record, limits));
+  PCP_TRY_STATUS(apply_in_place(candidate, record, limits, nullptr));
+  PCP_TRY_STATUS(admit_transition(state, candidate, record));
   state = std::move(candidate);
   return Status::success();
 }
+
+namespace detail {
+
+Status replay_transition(FacilityState& state, const TransitionRecord& record,
+                         const FacilityState& published, const Limits& limits) {
+  // Every one of these collections is retired down to its bound and no further, so
+  // the size it was published with acts exactly like the bound in force then.
+  Limits bounds = limits;
+  bounds.max_attempts = published.attempts().size();
+  bounds.max_replay_records = published.operation_count();
+  bounds.max_mode_history = published.mode_history().size();
+  bounds.max_transition_log_entries = published.transition_log().size();
+  bounds.max_permissions = published.permissions().size();
+  FacilityState candidate = state;
+  PCP_TRY_STATUS(apply_in_place(candidate, record, bounds, &published));
+  state = std::move(candidate);
+  return Status::success();
+}
+
+}  // namespace detail
 
 }  // namespace power_control_plane

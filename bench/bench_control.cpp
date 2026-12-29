@@ -22,6 +22,16 @@
 #include <system_error>
 #include <vector>
 
+#if defined(_WIN32)
+#if !defined(NOMINMAX)
+#define NOMINMAX
+#endif
+#if !defined(WIN32_LEAN_AND_MEAN)
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "power_control_plane/engine.hpp"
 #include "power_control_plane/version.hpp"
 
@@ -182,22 +192,86 @@ Result<AuthorizationDecision> grant_permission(ControlPlane& plane, WriterLease&
   return plane.grant_permission(lease, grant, request.value());
 }
 
+// Issues and observes through one adapter and has the outcome checked by another one: the
+// control plane accepts a verification only from an adapter that did not acknowledge.
+class SeparatelyVerified final : public ActuationAdapter {
+ public:
+  SeparatelyVerified(SimulationAdapter& acting, SimulationAdapter& verifying)
+      : acting_(acting), verifying_(verifying) {}
+
+  [[nodiscard]] AdapterId id() const override { return acting_.id(); }
+  [[nodiscard]] Result<Acknowledgement> issue(const IssuedCommand& command) override {
+    return acting_.issue(command);
+  }
+  [[nodiscard]] Result<ObservedEffect> observe(const IssuedCommand& command) override {
+    return acting_.observe(command);
+  }
+  [[nodiscard]] Result<VerificationReport> verify(const IssuedCommand& command,
+                                                  const ObservedEffect& effect) override {
+    return verifying_.verify(command, effect);
+  }
+  [[nodiscard]] bool synthetic() const noexcept override { return true; }
+
+ private:
+  SimulationAdapter& acting_;
+  SimulationAdapter& verifying_;
+};
+
+// The benchmark removes its own store root. A folder that holds something else is not its
+// own, so it is refused instead of being deleted.
+bool may_be_removed(const std::filesystem::path& root) {
+  std::error_code error;
+  if (!std::filesystem::exists(root, error)) {
+    return !error;
+  }
+  return std::filesystem::is_directory(root, error) &&
+         (std::filesystem::is_empty(root, error) ||
+          std::filesystem::exists(root / "pcp-authority.bin", error));
+}
+
+// An argument of the command line as a path. Windows hands arguments over in its own code
+// page, which some standard libraries take for UTF-8.
+std::filesystem::path path_argument(const char* argument) {
+#if defined(_WIN32)
+  const int size = ::MultiByteToWideChar(CP_ACP, 0, argument, -1, nullptr, 0);
+  if (size <= 0) {
+    return {};
+  }
+  std::wstring wide(static_cast<std::size_t>(size), L'\0');
+  ::MultiByteToWideChar(CP_ACP, 0, argument, -1, wide.data(), size);
+  wide.resize(wide.size() - 1);
+  return wide;
+#else
+  return argument;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::uint64_t scale = 1;
-  std::string root = "pcp-bench-store";
+  std::filesystem::path root = "pcp-bench-store";
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
-    if (argument == "--scale" && index + 1 < argc) {
-      scale = std::strtoull(argv[++index], nullptr, 10);
-    } else if (argument == "--root" && index + 1 < argc) {
-      root = argv[++index];
+    const std::string value = index + 1 < argc ? argv[++index] : "";
+    if (argument == "--scale" && !value.empty() && value.size() <= 6 && value != "0" &&
+        value.find_first_not_of("0123456789") == std::string::npos) {
+      scale = std::strtoull(value.c_str(), nullptr, 10);
+    } else if (argument == "--root" && !value.empty()) {
+      root = path_argument(value.c_str());
+    } else {
+      std::cerr << "usage: pcp_bench [--root <path>] [--scale <1..999999>]\n";
+      return 1;
     }
   }
   if (scale == 0) {
     scale = 1;
   }
+  if (!may_be_removed(root)) {
+    std::cerr << "the root exists and is not a store of this benchmark; it is left alone\n";
+    return 1;
+  }
+  const std::u8string root_text = root.u8string();
 
   std::error_code error;
   std::filesystem::remove_all(root, error);
@@ -223,7 +297,8 @@ int main(int argc, char** argv) {
             << "debug (assertions enabled)"
 #endif
             << "\n";
-  std::cout << "scale multiplier: " << scale << ", store root: " << root << "\n";
+  std::cout << "scale multiplier: " << scale << ", store root: "
+            << std::string(root_text.begin(), root_text.end()) << "\n";
   std::cout << "durable filesystem: real host file system\n\n";
   std::cout << std::left << std::setw(34) << "scenario" << std::setw(10) << "label"
             << std::right << std::setw(13) << "completed" << std::setw(13) << "wall"
@@ -231,7 +306,8 @@ int main(int argc, char** argv) {
 
   EngineOptions options;
   options.retained_publications = 8;
-  auto plane = ControlPlane::open(root, StoreOpenMode::read_write, options);
+  auto plane = ControlPlane::open(std::string(root_text.begin(), root_text.end()),
+                                  StoreOpenMode::read_write, options);
   if (!plane.has_value()) {
     std::cerr << "open failed: " << plane.error().describe() << '\n';
     return 1;
@@ -401,7 +477,7 @@ int main(int argc, char** argv) {
            std::to_string(committed) + " committed");
   }
 
-  // 5. Full attempt lifecycle through the deterministic simulator. Each of the six
+  // 5. Full attempt lifecycle through the deterministic simulator. Each of the five
   //    published facts is a separate durable commit.
   {
     const std::uint64_t operations = 40ull * scale;
@@ -417,9 +493,12 @@ int main(int argc, char** argv) {
       }
       SimulationAdapter adapter(AdapterId::parse("bench-adapter").value(),
                                 SimulationBehaviour::full_success);
+      SimulationAdapter verifier(AdapterId::parse("bench-verifier").value(),
+                                 SimulationBehaviour::full_success);
+      SeparatelyVerified separately(adapter, verifier);
       ActuationOutcome outcome;
       auto decision = plane.value().actuate(lease.value(), intent.value(), request.value(),
-                                            adapter, outcome);
+                                            separately, outcome);
       if (!decision.has_value()) {
         std::cerr << "actuate failed: " << decision.error().describe() << '\n';
         return 1;
@@ -429,7 +508,7 @@ int main(int argc, char** argv) {
       }
     }
     const double seconds = watch.seconds();
-    report("attempt lifecycle (6 commits)", "REAL", operations, seconds,
+    report("attempt lifecycle (5 commits)", "REAL", operations, seconds,
            std::to_string(verified) + " verified, SYNTHETIC actuation evidence");
     if (verified != operations) {
       std::cerr << "not every attempt reached verified\n";
@@ -497,6 +576,11 @@ int main(int argc, char** argv) {
   plane.value().close();
 
   std::filesystem::remove_all(root, error);
-  std::cout << "benchmark residue removed: " << root << '\n';
+  if (error) {
+    std::cerr << "the store root could not be removed: " << error.message() << '\n';
+    return 1;
+  }
+  std::cout << "benchmark residue removed: "
+            << std::string(root_text.begin(), root_text.end()) << '\n';
   return 0;
 }

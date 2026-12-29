@@ -180,14 +180,19 @@ namespace detail {
 inline int run_all_impl(int argc, char** argv, const char* suite_name) {
   const auto& cases = ::pcp_test::Registry::instance().cases();
   std::string filter;
-  if (argc > 1) {
+  std::string only;
+  if (argc > 2 && std::string_view(argv[1]) == "--case") {
+    // Exactly the one test of that name; the exit status is 2 when there is none.
+    only = argv[2];
+  } else if (argc > 1) {
     filter = argv[1];
   }
   std::size_t passed = 0;
   std::size_t failed = 0;
   std::size_t skipped = 0;
   for (const ::pcp_test::TestCase& test : cases) {
-    if (!filter.empty() && test.name.find(filter) == std::string::npos) {
+    if ((!filter.empty() && test.name.find(filter) == std::string::npos) ||
+        (!only.empty() && test.name != only)) {
       ++skipped;
       continue;
     }
@@ -216,6 +221,9 @@ inline int run_all_impl(int argc, char** argv, const char* suite_name) {
     std::cout << ", " << skipped << " filtered out";
   }
   std::cout << '\n';
+  if (!only.empty() && passed + failed == 0) {
+    return 2;
+  }
   return failed == 0 ? 0 : 1;
 }
 }  // namespace detail
